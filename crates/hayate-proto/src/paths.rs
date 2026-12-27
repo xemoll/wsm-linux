@@ -8,6 +8,7 @@ fn env_path(key: &str) -> Option<PathBuf> {
     env::var_os(key)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .map(|path| std::path::absolute(&path).unwrap_or(path))
 }
 
 pub fn home_dir() -> PathBuf {

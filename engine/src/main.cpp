@@ -21,7 +21,7 @@ void usage() {
         "  hayate-engine snapshot\n"
         "  hayate-engine plan [options]\n"
         "  hayate-engine run --plan PLAN.json [--state FILE] [--events FILE] [--affinity auto|off]\n"
-        "  hayate-engine qmp --socket PATH <status|ping|quit|powerdown|reset|balloon|set-balloon|block|cpus|screendump|send-key|hmp|execute>\n"
+        "  hayate-engine qmp --socket PATH <status|ping|pause|resume|quit|powerdown|reset|balloon|set-balloon|block|cpus|screendump|send-key|hmp|execute>\n"
         "  hayate-engine memopt [--pid N]\n"
         "  hayate-engine latency\n"
         "  hayate-engine rebalance --pid N [--dry-run]\n"
@@ -33,7 +33,7 @@ void usage() {
         "  --vm-dir DIR --disk FILE --opencore FILE --ovmf-code FILE --ovmf-vars FILE\n"
         "  [--base-system FILE] [--qemu-bin FILE] [--gpu vmware-svga|std|none] [--resolution WxH]\n"
         "  [--vnc HOST:DISPLAY | --vnc ''] [--display vnc|gtk|sdl] [--keymap LAYOUT] [--mouse tablet|mouse|both]\n"
-        "  [--ssh-port N] [--audio-on|--audio-off] [--audio-backend auto|pipewire|pa|alsa|none] [--audio-device usb-audio|hda|both]\n"
+        "  [--ssh-port N] [--guest-ssh-port N] [--audio-on|--audio-off] [--audio-backend auto|pipewire|pa|alsa|none] [--audio-device usb-audio|hda|both]\n"
         "  [--hugepages|--no-hugepages] [--cache auto|none|writeback|unsafe]\n"
         "  [--aio auto|io_uring|threads] [--disk-bus sata|nvme|virtio] [--cpu-model macos|host]\n"
         "  [--extra-arg VALUE]...\n");

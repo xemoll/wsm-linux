@@ -6,17 +6,19 @@
 //! reflink copies when available).
 
 use crate::data::Paths;
-use hayate_proto::paths;
+use hayate_proto::engine;
 use hayate_proto::state;
-use hayate_proto::state::VmState;
+use hayate_proto::state::{parse_vnc_endpoint, VmState};
 use hayate_proto::validate_vm_name;
 use serde_json::Value;
-use std::fs::{self, OpenOptions};
-use std::io;
+use std::collections::HashSet;
+use std::ffi::CString;
+use std::fs;
+use std::net::TcpListener;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::os::unix::process::CommandExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 /// Which signal a stop request should deliver.
@@ -64,52 +66,69 @@ pub fn hayate_bin() -> Option<PathBuf> {
     None
 }
 
-/// Spawn the `hayate` CLI detached with the given arguments.
-fn spawn_hayate(args: &[String]) -> Result<(), String> {
-    let bin = hayate_bin().ok_or_else(|| "wsm-linux CLI not found in PATH".to_string())?;
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("cannot spawn hayate: {e}"))?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+fn cli(paths: &Paths) -> Result<Command, String> {
+    let mut command = Command::new(hayate_bin().ok_or("wsm-linux CLI not found in PATH")?);
+    command.env("HAYATE_DATA_DIR", &paths.data_dir);
+    Ok(command)
 }
 
-/// Verify the VM is alive before trying to attach a viewer/terminal. Without
-/// this check the spawned `hayate` helper fails silently in the background and
-/// the TUI appears to do nothing when the user presses `v`/`p`.
-fn require_running_vm(paths: &Paths, name: &str) -> Result<VmState, String> {
+fn cli_output(paths: &Paths, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut command = cli(paths)?;
+    if !matches!(args, ["view", _, "--start"]) {
+        command.env_remove("WSM_OSK");
+    }
+    let output = command
+        .args(args)
+        .output()
+        .map_err(|err| format!("cannot run wsm-linux: {err}"))?;
+    if !output.status.success() {
+        let reason = String::from_utf8_lossy(&output.stderr);
+        return Err(reason
+            .lines()
+            .next()
+            .unwrap_or("wsm-linux failed")
+            .to_string());
+    }
+    Ok(output.stdout)
+}
+
+pub(crate) fn list_apps(paths: &Paths, name: &str) -> Result<Vec<String>, String> {
+    require_running_vm(paths, name)?;
+    let bytes = cli_output(paths, &["apps", name, "--json"])?;
+    let mut data: Value = serde_json::from_slice(&bytes).map_err(|err| err.to_string())?;
+    serde_json::from_value(data["apps"].take()).map_err(|err| format!("invalid app list: {err}"))
+}
+
+pub(crate) fn app_action(
+    paths: &Paths,
+    name: &str,
+    app: &str,
+    shortcut: bool,
+) -> Result<String, String> {
+    if shortcut {
+        cli_output(paths, &["desktop", "export", name, &format!("--app={app}")])?;
+        Ok(format!("Exported Linux shortcut for '{app}' on '{name}'"))
+    } else {
+        cli_output(paths, &["open", name, "--view", "--", app])?;
+        Ok(format!("Opened '{app}' on '{name}'"))
+    }
+}
+
+pub(crate) fn require_running_vm(paths: &Paths, name: &str) -> Result<VmState, String> {
     validate_vm_name(name)?;
     let state = state::read_state(&paths.vm_dir(name))?
         .ok_or_else(|| format!("no state for '{name}' — press Enter to start it"))?;
-    if !state::pid_alive(state.qemu_pid) && !state::pid_alive(state.pid) {
+    if !state.qemu_alive(&paths.vm_dir(name)) {
         return Err(format!("'{name}' is not running — press Enter to start it"));
     }
     Ok(state)
 }
 
-/// Parse a VNC endpoint like `127.0.0.1:0` into (host, port).
-fn vnc_host_port(vnc: &str) -> Option<(String, u16)> {
-    let trimmed = vnc.trim();
-    let (host, display) = trimmed.rsplit_once(':')?;
-    let port = 5900u16.checked_add(display.parse::<u16>().ok()?)?;
-    let host = if host.is_empty() { "127.0.0.1" } else { host };
-    Some((host.to_string(), port))
-}
-
 fn port_accepting(host: &str, port: u16) -> bool {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|addr| addr.strip_suffix(']'))
+        .unwrap_or(host);
     let Ok(mut addrs) = (host, port).to_socket_addrs() else {
         return false;
     };
@@ -117,9 +136,13 @@ fn port_accepting(host: &str, port: u16) -> bool {
 }
 
 /// Open the selected VM's VNC display through `wsm-linux view <vm>`.
-pub fn open_view(paths: &Paths, name: &str) -> Result<(), String> {
+pub fn open_view(paths: &Paths, name: &str, start: bool) -> Result<(), String> {
+    if start {
+        validate_vm_name(name)?;
+        return cli_output(paths, &["view", name, "--start"]).map(|_| ());
+    }
     let state = require_running_vm(paths, name)?;
-    let Some((host, port)) = vnc_host_port(&state.vnc) else {
+    let Some((host, port)) = parse_vnc_endpoint(&state.vnc) else {
         return Err(format!(
             "'{name}' has no VNC display configured (vnc='{}')",
             state.vnc
@@ -130,120 +153,25 @@ pub fn open_view(paths: &Paths, name: &str) -> Result<(), String> {
             "VNC display {host}:{port} is not accepting connections yet — wait until the VM finishes booting"
         ));
     }
-    spawn_hayate(&["view".to_string(), name.to_string()])
+    cli_output(paths, &["view", name]).map(|_| ())
 }
 
 /// Open an SSH session through `wsm-linux ssh <vm>`.
-pub fn open_ssh(paths: &Paths, name: &str) -> Result<(), String> {
+pub fn prepare_ssh(paths: &Paths, name: &str) -> Result<Command, String> {
     let state = require_running_vm(paths, name)?;
-    if state.ssh_port <= 0 {
+    if !(1..=65535).contains(&state.ssh_port) {
         return Err(format!("'{name}' has no SSH port configured"));
     }
-    if !port_accepting("127.0.0.1", state.ssh_port as u16) {
-        return Err(format!(
-            "SSH port 127.0.0.1:{} is not accepting connections yet — wait until the guest finishes booting",
-            state.ssh_port
-        ));
-    }
-    spawn_hayate(&["ssh".to_string(), name.to_string()])
+    let mut cli = cli(paths)?;
+    cli.args(["ssh", name]);
+    Ok(cli)
 }
 
 /// Spawn `hayate-engine run` detached (new session); a helper thread reaps it.
 pub fn start_vm(paths: &Paths, name: &str) -> Result<(), String> {
     validate_vm_name(name)?;
     let vm_dir = paths.vm_dir(name);
-    let plan_file = vm_dir.join("plan.json");
-    if !plan_file.is_file() {
-        return Err(format!(
-            "no plan.json at {} — boot it once with `wsm-linux up {name}` to create one",
-            plan_file.display()
-        ));
-    }
-    if let Some(s) = state::read_state(&vm_dir)? {
-        if (s.engine_pid > 0 && state::pid_alive(s.engine_pid))
-            || (s.qemu_pid > 0 && state::pid_alive(s.qemu_pid))
-        {
-            return Err(format!("'{name}' is already running"));
-        }
-    }
-    if vm_dir.join("qmp.sock").exists() {
-        let _ = fs::remove_file(vm_dir.join("qmp.sock"));
-    }
-    let engine = paths::engine_bin().ok_or_else(|| {
-        "hayate-engine not found (set HAYATE_ENGINE or install it in PATH)".to_string()
-    })?;
-    fs::create_dir_all(&vm_dir).map_err(|e| format!("cannot create {}: {e}", vm_dir.display()))?;
-    let runner_log = vm_dir.join("runner.log");
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&runner_log)
-        .map_err(|e| format!("cannot open runner.log: {e}"))?;
-    let log2 = log
-        .try_clone()
-        .map_err(|e| format!("cannot clone runner.log handle: {e}"))?;
-    let mut cmd = Command::new(&engine);
-    cmd.arg("run")
-        .arg("--plan")
-        .arg(&plan_file)
-        .arg("--state")
-        .arg(vm_dir.join("vm-state.json"))
-        .arg("--events")
-        .arg(vm_dir.join("events.jsonl"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log2));
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("cannot spawn {}: {e}", engine.display()))?;
-    // Catch immediate failures (bad binary, duplicate start, invalid plan)
-    // instead of reporting "starting…" for a process that already exited.
-    for _ in 0..20 {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let detail = std::fs::read_to_string(&runner_log)
-                    .ok()
-                    .and_then(|text| {
-                        text.lines()
-                            .rev()
-                            .find(|line| !line.trim().is_empty())
-                            .map(str::trim)
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_default();
-                if status.code() == Some(3) {
-                    return Err(format!("'{name}' is already starting or running"));
-                }
-                let reason = if detail.is_empty() {
-                    format!("hayate-engine exited immediately ({status})")
-                } else {
-                    format!("hayate-engine exited immediately ({status}): {detail}")
-                };
-                return Err(reason);
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            Err(e) => return Err(format!("cannot monitor hayate-engine: {e}")),
-        }
-    }
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
-}
-
-/// Send a signal to a PID if it is positive.
-fn signal_pid(pid: i64, sig: i32) {
-    if pid > 0 {
-        unsafe {
-            libc::kill(pid as libc::pid_t, sig);
-        }
-    }
+    engine::start_saved(&vm_dir).map(|_| ())
 }
 
 /// Deliver SIGTERM or SIGKILL to a VM's engine and QEMU processes.
@@ -256,13 +184,7 @@ pub fn stop_vm(paths: &Paths, name: &str, which: StopSignal) -> Result<StopOutco
         StopSignal::Term => libc::SIGTERM,
         StopSignal::Kill => libc::SIGKILL,
     };
-    let mut any = false;
-    for pid in [s.engine_pid, s.qemu_pid] {
-        if pid > 0 && state::pid_alive(pid) {
-            signal_pid(pid, sig);
-            any = true;
-        }
-    }
+    let any = s.signal(&paths.vm_dir(name), sig)?;
     Ok(if any {
         StopOutcome::Signalled
     } else {
@@ -296,115 +218,162 @@ pub fn delete_vm(paths: &Paths, name: &str) -> Result<u64, String> {
     if !dir.is_dir() {
         return Err(format!("'{name}' does not exist"));
     }
-    if let Some(s) = state::read_state(&dir)? {
-        if (s.engine_pid > 0 && state::pid_alive(s.engine_pid))
-            || (s.qemu_pid > 0 && state::pid_alive(s.qemu_pid))
-        {
-            return Err(format!("'{name}' is still running — stop it first"));
-        }
-    }
+    let _lock = state::lock_stopped(&dir)?;
     let freed = dir_size(&dir);
     fs::remove_dir_all(&dir).map_err(|e| format!("cannot delete {}: {e}", dir.display()))?;
     Ok(freed)
 }
 
-/// Choose the next free SSH host port above the ports referenced by plans.
-pub fn next_ssh_port(paths: &Paths, base: i64) -> i64 {
-    let mut max_port = base.max(2222);
-    if let Ok(rd) = fs::read_dir(&paths.vms_dir) {
-        for entry in rd.flatten() {
-            let plan = entry.path().join("plan.json");
-            if let Ok(text) = fs::read_to_string(&plan) {
-                if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                    if let Some(p) = v.get("ssh_port").and_then(|p| p.as_i64()) {
-                        max_port = max_port.max(p);
-                    }
-                }
-            }
-            if let Ok(Some(s)) = state::read_state(&entry.path()) {
-                let _ = s;
-            }
+fn clone_ports(paths: &Paths) -> Result<(u16, u16), String> {
+    let mut used = HashSet::new();
+    let mut highest = 2222;
+    for vm in state::list_vms(&paths.vms_dir) {
+        if let Ok(port) = u16::try_from(vm.ssh_port) {
+            highest = highest.max(port);
+            used.insert(port);
+        }
+        if let Some((_, port)) = parse_vnc_endpoint(&vm.vnc) {
+            used.insert(port);
         }
     }
-    if max_port < 65535 {
-        max_port + 1
-    } else {
-        2222
-    }
+    let available =
+        |port: &u16| !used.contains(port) && TcpListener::bind(("127.0.0.1", *port)).is_ok();
+    let ssh = (highest..=u16::MAX)
+        .skip(1)
+        .chain(2222..=highest)
+        .find(available)
+        .ok_or("no free SSH port")?;
+    let vnc = (5900..=65535)
+        .find(|port| *port != ssh && available(port))
+        .ok_or("no free VNC port")?;
+    Ok((ssh, vnc - 5900))
 }
 
-/// Rewrite a cloned plan document for `dst` in `new_vm_dir`.
-///
-/// Pure so the tests can verify every rewritten field without touching disk.
-pub fn rewrite_plan_for_clone(
+fn clone_mac(name: &str) -> String {
+    let hash = name.bytes().fold(1469598103934665603_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(1099511628211)
+    });
+    format!(
+        "52:54:00:{:02x}:{:02x}:{:02x}",
+        (hash >> 16) & 255,
+        (hash >> 8) & 255,
+        hash & 255
+    )
+}
+
+fn rewrite_plan_for_clone(
     plan: &Value,
     src: &str,
     dst: &str,
     old_vm_dir: &Path,
     new_vm_dir: &Path,
-    new_ssh_port: i64,
+    ports: (u16, u16),
 ) -> Result<Value, String> {
     let mut plan = plan.clone();
-    let obj = plan
-        .as_object_mut()
-        .ok_or_else(|| "plan.json is not an object".to_string())?;
-    let old_dir = old_vm_dir.to_string_lossy().to_string();
-    let new_dir = new_vm_dir.to_string_lossy().to_string();
-    let old_port = obj.get("ssh_port").and_then(|v| v.as_i64()).unwrap_or(2222);
-    obj.insert("name".to_string(), Value::String(dst.to_string()));
-    obj.insert(
-        "qmp".to_string(),
-        Value::String(new_vm_dir.join("qmp.sock").to_string_lossy().to_string()),
-    );
-    obj.insert("ssh_port".to_string(), Value::from(new_ssh_port));
-    obj.insert("vnc".to_string(), Value::String("127.0.0.1:0".to_string()));
-    let old_hayate_name = format!("hayate-{src}");
-    let new_hayate_name = format!("hayate-{dst}");
-    let old_fwd = format!("tcp:127.0.0.1:{old_port}-:22");
-    let new_fwd = format!("tcp:127.0.0.1:{new_ssh_port}-:22");
-    if let Some(argv) = obj.get_mut("argv").and_then(|v| v.as_array_mut()) {
-        let mut replace_next = false;
-        let mut replace_vnc = false;
-        for arg in argv.iter_mut() {
-            let Some(s) = arg.as_str().map(|s| s.to_string()) else {
-                replace_next = false;
-                replace_vnc = false;
-                continue;
-            };
-            if replace_next {
-                if s == old_hayate_name {
-                    *arg = Value::String(new_hayate_name.clone());
+    let obj = plan.as_object_mut().ok_or("plan.json is not an object")?;
+    let (ssh, display) = ports;
+    let old_dir = format!("{}/", old_vm_dir.display());
+    let new_dir = format!("{}/", new_vm_dir.display());
+    let old_port = obj.get("ssh_port").and_then(Value::as_i64).unwrap_or(2222);
+    let old_fwd = format!("hostfwd=tcp:127.0.0.1:{old_port}-:");
+    let new_fwd = format!("hostfwd=tcp:127.0.0.1:{ssh}-:");
+    let mut vnc = String::new();
+    let argv = obj
+        .get_mut("argv")
+        .and_then(Value::as_array_mut)
+        .ok_or("missing argv in plan")?;
+    let mut option = String::new();
+    for arg in argv {
+        let value = arg.as_str().ok_or("invalid argv in plan")?;
+        let mut updated = value.replace(&old_dir, &new_dir);
+        match option.as_str() {
+            "-name" if value == format!("hayate-{src}") => updated = format!("hayate-{dst}"),
+            "-vnc" => {
+                vnc = format!("127.0.0.1:{display}");
+                updated.clone_from(&vnc);
+            }
+            "-netdev" => updated = updated.replace(&old_fwd, &new_fwd),
+            "-device" if value.contains("netdev=net0") => {
+                if let Some(mac) = value.split(',').find_map(|item| item.strip_prefix("mac=")) {
+                    updated =
+                        updated.replace(&format!("mac={mac}"), &format!("mac={}", clone_mac(dst)));
                 }
-                replace_next = false;
-                continue;
             }
-            if replace_vnc {
-                *arg = Value::String("127.0.0.1:0".to_string());
-                replace_vnc = false;
-                continue;
+            "-drive" => {
+                let has = |field| value.split(',').any(|item| item == field);
+                let file = value
+                    .split(',')
+                    .find_map(|item| item.strip_prefix("file="))
+                    .ok_or("unsupported drive in plan")?;
+                let path = Path::new(file);
+                if path.starts_with(old_vm_dir)
+                    && (path.parent() != Some(old_vm_dir) || !image_file(path) || !path.is_file())
+                {
+                    return Err(format!("missing or unsupported local image: {file}"));
+                }
+                if !has("readonly=on") && !has("snapshot=on") {
+                    if has("id=BaseSystem") {
+                        updated.push_str(",snapshot=on");
+                    } else if path.parent() != Some(old_vm_dir) {
+                        return Err(format!(
+                            "cannot safely clone external writable drive: {file}"
+                        ));
+                    }
+                }
             }
-            if s == "-name" {
-                replace_next = true;
-                continue;
+            "-blockdev" | "-hda" | "-hdb" | "-hdc" | "-hdd" | "-pflash" => {
+                return Err(format!("cannot safely clone custom drive {option}"))
             }
-            if s == "-vnc" {
-                replace_vnc = true;
-                continue;
-            }
-            if s.contains(&old_fwd) {
-                *arg = Value::String(s.replace(&old_fwd, &new_fwd));
-                continue;
-            }
-            if s.contains(&old_dir) {
-                *arg = Value::String(s.replace(&old_dir, &new_dir));
-            }
+            _ => {}
         }
+        option.clear();
+        if value.starts_with('-') {
+            option.push_str(value);
+        }
+        *arg = Value::String(updated);
     }
+    obj.insert("name".into(), Value::from(dst));
+    obj.insert("qmp".into(), Value::from(format!("{new_dir}qmp.sock")));
+    obj.insert("ssh_port".into(), Value::from(ssh));
+    obj.insert("vnc".into(), Value::from(vnc));
     Ok(plan)
 }
 
-/// Clone a VM directory: copy disk images (reflink when the filesystem allows
-/// it) and rewrite `plan.json` for the new name and port.
+fn image_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "qcow2" | "img" | "raw" | "iso" | "fd"
+            )
+        })
+}
+
+fn publish_clone(staging: &Path, destination: &Path) -> Result<(), String> {
+    let from =
+        CString::new(staging.as_os_str().as_encoded_bytes()).map_err(|err| err.to_string())?;
+    let to =
+        CString::new(destination.as_os_str().as_encoded_bytes()).map_err(|err| err.to_string())?;
+    if unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } != 0
+    {
+        return Err(format!(
+            "cannot publish clone {}: {}",
+            destination.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 pub fn clone_vm(paths: &Paths, src: &str, dst: &str) -> Result<PathBuf, String> {
     validate_vm_name(src)?;
     validate_vm_name(dst)?;
@@ -413,82 +382,76 @@ pub fn clone_vm(paths: &Paths, src: &str, dst: &str) -> Result<PathBuf, String> 
     if !src_dir.is_dir() {
         return Err(format!("'{src}' does not exist"));
     }
-    if dst_dir.exists() {
+    if dst_dir.symlink_metadata().is_ok() {
         return Err(format!("'{dst}' already exists"));
     }
-    if let Some(s) = state::read_state(&src_dir)? {
-        if s.engine_pid > 0 && state::pid_alive(s.engine_pid) {
-            return Err(format!("stop '{src}' before cloning it"));
+    let source_lock = state::lock_stopped(&src_dir)?;
+    let staging = paths
+        .vms_dir
+        .join(format!(".clone-{dst}-{}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staging)
+        .map_err(|err| format!("cannot stage clone: {err}"))?;
+    let result = (|| {
+        let plan_file = src_dir.join("plan.json");
+        if plan_file.is_symlink() {
+            return Err("cannot clone a linked plan".into());
         }
-    }
-    fs::create_dir_all(&dst_dir)
-        .map_err(|e| format!("cannot create {}: {e}", dst_dir.display()))?;
-    let plan_file = src_dir.join("plan.json");
-    let mut copied_disk = false;
-    if plan_file.is_file() {
-        let text = fs::read_to_string(&plan_file)
-            .map_err(|e| format!("cannot read {}: {e}", plan_file.display()))?;
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("invalid {}: {e}", plan_file.display()))?;
-        let port = next_ssh_port(paths, 2222);
-        let rewritten = rewrite_plan_for_clone(&value, src, dst, &src_dir, &dst_dir, port)?;
-        let out = serde_json::to_string_pretty(&rewritten)
-            .map_err(|e| format!("cannot encode plan: {e}"))?;
-        fs::write(dst_dir.join("plan.json"), format!("{out}\n"))
-            .map_err(|e| format!("cannot write cloned plan: {e}"))?;
-    }
-    let rd =
-        fs::read_dir(&src_dir).map_err(|e| format!("cannot list {}: {e}", src_dir.display()))?;
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
+        let mut copied_disk = false;
+        for entry in fs::read_dir(&src_dir).map_err(|err| err.to_string())? {
+            let entry = entry.map_err(|err| err.to_string())?;
+            let path = entry.path();
+            if !image_file(&path) {
+                continue;
+            }
+            if !entry.file_type().map_err(|err| err.to_string())?.is_file() {
+                return Err(format!("refusing non-regular image: {}", path.display()));
+            }
+            let output = Command::new("cp")
+                .args(["--reflink=auto", "--sparse=always", "--"])
+                .arg(&path)
+                .arg(staging.join(entry.file_name()))
+                .output()
+                .map_err(|err| format!("cannot run cp: {err}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "cannot copy {}: {}",
+                    path.display(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("fd"))
+            {
+                copied_disk = true;
+            }
         }
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        let lower = name_str.to_ascii_lowercase();
-        let is_disk = lower.ends_with(".qcow2")
-            || lower.ends_with(".img")
-            || lower.ends_with(".raw")
-            || lower.ends_with(".iso");
-        if !is_disk {
-            continue;
+        if !copied_disk {
+            return Err(format!("'{src}' has no local disk image to clone"));
         }
-        let dest = dst_dir.join(name_str);
-        copy_sparse(&path, &dest)?;
-        copied_disk = true;
-    }
-    if !copied_disk && !dst_dir.join("plan.json").is_file() {
-        let _ = fs::remove_dir_all(&dst_dir);
-        return Err(format!(
-            "'{src}' has neither a plan nor a disk image to clone"
-        ));
-    }
-    Ok(dst_dir)
-}
-
-/// Copy a disk image preserving sparseness and using reflinks when supported.
-fn copy_sparse(src: &Path, dst: &Path) -> Result<(), String> {
-    let status = Command::new("cp")
-        .arg("--reflink=auto")
-        .arg("--sparse=always")
-        .arg(src)
-        .arg(dst)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    if let Ok(st) = status {
-        if st.success() {
-            return Ok(());
+        let publish = fs::File::open(&paths.vms_dir).map_err(|err| err.to_string())?;
+        publish.lock().map_err(|err| err.to_string())?;
+        if plan_file.try_exists().map_err(|err| err.to_string())? {
+            let text =
+                fs::read_to_string(&plan_file).map_err(|err| format!("cannot read plan: {err}"))?;
+            let value: Value =
+                serde_json::from_str(&text).map_err(|err| format!("invalid plan: {err}"))?;
+            let rewritten =
+                rewrite_plan_for_clone(&value, src, dst, &src_dir, &dst_dir, clone_ports(paths)?)?;
+            let data = serde_json::to_vec_pretty(&rewritten).map_err(|err| err.to_string())?;
+            fs::write(staging.join("plan.json"), data)
+                .map_err(|err| format!("cannot write cloned plan: {err}"))?;
         }
+        publish_clone(&staging, &dst_dir)?;
+        Ok(dst_dir)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
     }
-    fs::copy(src, dst).map_err(|e: io::Error| {
-        format!("cannot copy {} to {}: {e}", src.display(), dst.display())
-    })?;
-    Ok(())
+    source_lock.unlock().map_err(|err| err.to_string())?;
+    result
 }
 
 #[cfg(test)]
@@ -517,18 +480,19 @@ mod tests {
         let plan = json!({
             "name": "macos",
             "ssh_port": 2222,
+            "guest_ssh_port": 3022,
             "vnc": "127.0.0.1:3",
             "qmp": "/data/vms/macos/qmp.sock",
             "argv": [
                 "/usr/bin/qemu-system-x86_64",
                 "-name", "hayate-macos",
                 "-vnc", "127.0.0.1:3",
-                "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22",
-                "-drive", "file=/data/vms/macos/disk.qcow2,if=none"
+                "-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:3022",
+                "-serial", "file:/data/vms/macos/serial.log"
             ]
         });
-        let out =
-            rewrite_plan_for_clone(&plan, "macos", "macos-copy", old_dir, new_dir, 2223).unwrap();
+        let out = rewrite_plan_for_clone(&plan, "macos", "macos-copy", old_dir, new_dir, (2223, 0))
+            .unwrap();
         assert_eq!(out["name"], "macos-copy");
         assert_eq!(out["ssh_port"], 2223);
         assert_eq!(out["vnc"], "127.0.0.1:0");
@@ -541,9 +505,10 @@ mod tests {
             .collect();
         assert_eq!(argv[2], "hayate-macos-copy");
         assert_eq!(argv[4], "127.0.0.1:0");
-        assert_eq!(argv[6], "user,id=net0,hostfwd=tcp:127.0.0.1:2223-:22");
-        assert_eq!(argv[8], "file=/data/vms/macos-copy/disk.qcow2,if=none");
-        assert!(rewrite_plan_for_clone(&json!([]), "a", "b", old_dir, new_dir, 1).is_err());
+        assert_eq!(argv[6], "user,id=net0,hostfwd=tcp:127.0.0.1:2223-:3022");
+        assert_eq!(out["guest_ssh_port"], 3022);
+        assert_eq!(argv[8], "file:/data/vms/macos-copy/serial.log");
+        assert!(rewrite_plan_for_clone(&json!([]), "a", "b", old_dir, new_dir, (1, 0)).is_err());
     }
 
     #[test]
@@ -554,10 +519,10 @@ mod tests {
         fs::write(paths.vm_dir("a").join("plan.json"), r#"{"ssh_port":2230}"#).unwrap();
         fs::create_dir_all(paths.vm_dir("b")).unwrap();
         fs::write(paths.vm_dir("b").join("plan.json"), r#"{"ssh_port":2225}"#).unwrap();
-        assert_eq!(next_ssh_port(&paths, 2222), 2231);
+        assert!(clone_ports(&paths).unwrap().0 > 2230);
         fs::create_dir_all(paths.vm_dir("c")).unwrap();
         fs::write(paths.vm_dir("c").join("plan.json"), r#"{"ssh_port":65535}"#).unwrap();
-        assert_eq!(next_ssh_port(&paths, 2222), 2222);
+        assert!(![65535, 2230, 2225].contains(&clone_ports(&paths).unwrap().0));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -575,11 +540,14 @@ mod tests {
                 "-name", "hayate-src",
                 "-vnc", "127.0.0.1:1",
                 "-netdev", "user,hostfwd=tcp:127.0.0.1:2222-:22",
-                "-drive", format!("file={}/disk.qcow2", paths.vm_dir("src").display())
+                "-drive", format!("file={}/disk.qcow2", paths.vm_dir("src").display()),
+                "-device", "virtio-net-pci,netdev=net0,id=net0,mac=52:54:00:01:02:03",
+                "-drive", format!("if=pflash,file={}/OVMF_VARS.fd", paths.vm_dir("src").display())
             ]
         });
         fs::write(paths.vm_dir("src").join("plan.json"), plan.to_string()).unwrap();
         fs::write(paths.vm_dir("src").join("disk.qcow2"), b"fake qcow2").unwrap();
+        fs::write(paths.vm_dir("src").join("OVMF_VARS.fd"), b"vars").unwrap();
         fs::write(paths.vm_dir("src").join("serial.log"), b"not copied").unwrap();
         let new_dir = clone_vm(&paths, "src", "dst").unwrap();
         assert!(new_dir.join("plan.json").is_file());
@@ -588,23 +556,58 @@ mod tests {
         let cloned: Value =
             serde_json::from_str(&fs::read_to_string(new_dir.join("plan.json")).unwrap()).unwrap();
         assert_eq!(cloned["name"].as_str(), Some("dst"));
-        assert_eq!(cloned["ssh_port"].as_u64(), Some(2223));
+        let port = cloned["ssh_port"].as_u64().unwrap();
+        assert_ne!(port, 2222);
         assert_eq!(
             cloned["qmp"].as_str(),
             Some(new_dir.join("qmp.sock").to_string_lossy().as_ref())
         );
         let argv = cloned["argv"].as_array().unwrap();
         assert_eq!(argv[1].as_str(), Some("hayate-dst"));
-        assert_eq!(argv[3].as_str(), Some("127.0.0.1:0"));
-        assert_eq!(
-            argv[5].as_str(),
-            Some("user,hostfwd=tcp:127.0.0.1:2223-:22")
-        );
+        assert_eq!(argv[3], cloned["vnc"]);
+        assert_ne!(argv[3], plan["vnc"]);
+        assert_eq!(argv[5], format!("user,hostfwd=tcp:127.0.0.1:{port}-:22"));
         assert_eq!(argv[7], format!("file={}/disk.qcow2", new_dir.display()));
+        assert_eq!(fs::read(new_dir.join("OVMF_VARS.fd")).unwrap(), b"vars");
+        assert!(argv[9].as_str().unwrap().ends_with(&clone_mac("dst")));
+        let another = clone_vm(&paths, "src", "second").unwrap();
+        let second: Value =
+            serde_json::from_slice(&fs::read(another.join("plan.json")).unwrap()).unwrap();
+        assert_ne!(second["vnc"], cloned["vnc"]);
+        assert_ne!(second["ssh_port"], cloned["ssh_port"]);
+        assert_ne!(second["argv"][9], argv[9]);
         assert!(clone_vm(&paths, "src", "dst").is_err());
         assert!(clone_vm(&paths, "missing", "x").is_err());
         assert!(clone_vm(&paths, "src", "Bad Name").is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_clone_does_not_expose_partial_destinations() {
+        let root = temp_root("clone-error");
+        let paths = Paths::rooted(&root);
+        let source = paths.vm_dir("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("disk.qcow2"), b"test").unwrap();
+        for plan in [
+            "{",
+            r#"{"argv":["-drive","id=MacHDD,file=/other/disk.qcow2"]}"#,
+        ] {
+            fs::write(source.join("plan.json"), plan).unwrap();
+            assert!(clone_vm(&paths, "source", "dst").is_err());
+            assert_eq!(fs::read_dir(&paths.vms_dir).unwrap().count(), 1);
+        }
+        let incomplete = json!({"argv":["-drive",format!("file={}/missing.fd", source.display())]});
+        fs::write(source.join("plan.json"), incomplete.to_string()).unwrap();
+        assert!(clone_vm(&paths, "source", "dst")
+            .unwrap_err()
+            .contains("missing"));
+        std::os::unix::fs::symlink(source.join("disk.qcow2"), source.join("alias.img")).unwrap();
+        assert!(clone_vm(&paths, "source", "dst")
+            .unwrap_err()
+            .contains("non-regular"));
+        assert!(!paths.vm_dir("dst").exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -662,12 +665,12 @@ mod tests {
     #[test]
     fn vnc_endpoint_parsing_is_strict() {
         assert_eq!(
-            vnc_host_port("127.0.0.1:0"),
+            parse_vnc_endpoint("127.0.0.1:0"),
             Some(("127.0.0.1".into(), 5900))
         );
-        assert_eq!(vnc_host_port(":2"), Some(("127.0.0.1".into(), 5902)));
-        assert_eq!(vnc_host_port("bad"), None);
-        assert_eq!(vnc_host_port("127.0.0.1:notaport"), None);
+        assert_eq!(parse_vnc_endpoint(":2"), Some(("127.0.0.1".into(), 5902)));
+        assert_eq!(parse_vnc_endpoint("bad"), None);
+        assert_eq!(parse_vnc_endpoint("127.0.0.1:notaport"), None);
     }
 
     #[test]
@@ -676,7 +679,8 @@ mod tests {
         let paths = Paths::rooted(&root);
         let dir = paths.vm_dir("alpha");
         fs::create_dir_all(&dir).unwrap();
-        let err = open_view(&paths, "alpha").unwrap_err();
+        let err = open_view(&paths, "alpha", false).unwrap_err();
+        assert!(open_view(&paths, "bad name", true).is_err());
         assert!(
             err.contains("no state") || err.contains("not running"),
             "{err}"

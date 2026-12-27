@@ -2,10 +2,11 @@
 //! commands (`wsm-linux transfer info`, `wsm-linux transfer verify`, `wsm-linux transfer cleanup`).
 
 use std::fs;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use hayate_proto::config::Config;
 use hayate_proto::paths;
 use hayate_share::protocol::{
@@ -60,8 +61,7 @@ impl TransferManifest {
 
     pub fn write_to(&self, path: &Path) -> Result<()> {
         let body = serde_json::to_string_pretty(self).context("cannot serialize manifest")?;
-        fs::write(path, body).with_context(|| format!("cannot write {}", path.display()))?;
-        Ok(())
+        util::publish_file(path, true, |tmp| Ok(fs::write(tmp, body)?))
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
@@ -77,7 +77,16 @@ impl TransferManifest {
         let mut report = VerifyReport::default();
         for item in &self.items {
             let path = root.join(&item.name);
-            let Ok(meta) = fs::metadata(&path) else {
+            if path.parent() != Some(root)
+                || path.file_name().and_then(|name| name.to_str()) != Some(&item.name)
+            {
+                report.mismatched.push(VerifyMismatch {
+                    name: item.name.clone(),
+                    reason: "invalid filename".into(),
+                });
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 report.missing.push(item.name.clone());
                 continue;
             };
@@ -101,7 +110,7 @@ impl TransferManifest {
                         name: item.name.clone(),
                         reason: format!(
                             "sha256 mismatch (expected {}, got {actual})",
-                            &item.sha256[..item.sha256.len().min(12)]
+                            item.sha256.chars().take(12).collect::<String>()
                         ),
                     });
                 }
@@ -273,14 +282,14 @@ pub fn cmd_cleanup(ctx: &Ctx, root: &Path, max_age_s: u64) -> Result<i32> {
 
 /// Validate and strip a trailing `.app` suffix from a macOS application name.
 pub fn validate_app_name(app: &str) -> Result<&str> {
+    let app = app.trim();
     let clean = app.strip_suffix(".app").unwrap_or(app).trim();
     if clean.is_empty()
         || clean == "."
         || clean == ".."
         || clean.contains('/')
         || clean.contains('\\')
-        || clean.contains('\'')
-        || clean.contains('\0')
+        || clean.chars().any(char::is_control)
     {
         bail!("invalid app name: '{app}'");
     }
@@ -289,7 +298,77 @@ pub fn validate_app_name(app: &str) -> Result<&str> {
 
 /// Canonical archive filename stored in the host transfer directory.
 pub fn archive_filename(clean_app: &str) -> String {
-    format!("{}.app.zip", clean_app.replace(' ', "_"))
+    format!("{clean_app}.app.zip")
+}
+
+fn push_file(ctx: &Ctx, cfg: &Config, name: &str, path: &Path, open: bool) -> Result<i32> {
+    let filename = path
+        .file_name()
+        .and_then(|part| part.to_str())
+        .context("expected a UTF-8 filename")?;
+    if filename.chars().any(char::is_control) {
+        bail!("filename contains control characters");
+    }
+    let lower = filename.to_ascii_lowercase();
+    if open
+        && ![".dmg", ".pkg", ".app.zip"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+    {
+        bail!("--open requires a .dmg, .pkg or .app.zip file");
+    }
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!("expected a regular file, not a directory or device");
+    }
+    let bytes = metadata.len();
+    let dest = util::shell_quote(&format!("./{filename}"));
+    let launch = if open {
+        r#"open "$dest" || { echo 'file copied but macOS could not open it' >&2; exit 1; }"#
+    } else {
+        ""
+    };
+    let remote = format!(
+        r#"set -eu
+umask 077
+mkdir -p "$HOME/Downloads"
+cd "$HOME/Downloads"
+dest={dest}
+if [ -e "$dest" ] || [ -L "$dest" ]; then echo 'file already exists in Downloads' >&2; exit 1; fi
+tmp=$(mktemp ./.wsm-linux.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+cat > "$tmp"
+[ "$(wc -c < "$tmp")" -eq {bytes} ] || {{ echo 'incomplete upload' >&2; exit 1; }}
+ln "$tmp" "$dest"
+{launch}"#
+    );
+    let output = sshcmd::batch_ssh_command(cfg, name, &remote)?
+        .stdin(file)
+        .stdout(std::process::Stdio::null())
+        .output()
+        .context("cannot start ssh for upload")?;
+    if !output.status.success() {
+        bail!(
+            "transfer to '{name}' failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let guest_path = format!("~/Downloads/{filename}");
+    if ctx.json {
+        util::print_json(
+            &json!({ "vm": name, "path": guest_path, "bytes": bytes, "opened": open }),
+        )?;
+    } else {
+        println!("sent to {name}:{guest_path} ({})", util::human_bytes(bytes));
+    }
+    Ok(0)
 }
 
 /// Extract a pulled `.app.zip` archive into `dest_dir` using `unzip`.
@@ -322,51 +401,26 @@ fn pull_single_app(
     let clean = validate_app_name(app)?.to_string();
     let safe_zip = archive_filename(&clean);
     let out_path = root.join(&safe_zip);
-    let tmp_path = root.join(format!(".{safe_zip}.part"));
+    let quoted = util::shell_quote(&format!("{clean}.app"));
     let remote = format!(
-        "if [ -d '/Applications/{clean}.app' ]; then p='/Applications/{clean}.app'; \
-         elif [ -d \"$HOME/Applications/{clean}.app\" ]; then p=\"$HOME/Applications/{clean}.app\"; \
-         elif [ -d '/System/Applications/{clean}.app' ]; then p='/System/Applications/{clean}.app'; \
-         else echo 'application not found: {clean}.app' >&2; exit 2; fi; \
-         ditto -c -k --sequesterRsrc --keepParent \"$p\" -"
+        r#"app={quoted}; for dir in /Applications "$HOME/Applications" /System/Applications /System/Applications/Utilities; do if [ -d "$dir/$app" ]; then exec ditto -c -k --sequesterRsrc --keepParent "$dir/$app" -; fi; done; echo 'application not found' >&2; exit 2"#
     );
     let mut ssh_cmd = sshcmd::batch_ssh_command(cfg, name, &remote)?;
-    ssh_cmd
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = ssh_cmd
-        .spawn()
-        .with_context(|| format!("cannot start ssh to pull '{clean}.app'"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("failed to capture ssh stdout"))?;
-    let mut file = fs::File::create(&tmp_path)
-        .with_context(|| format!("cannot create {}", tmp_path.display()))?;
-    let bytes = std::io::copy(&mut stdout, &mut file).with_context(|| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("failed streaming '{clean}.app' to {}", tmp_path.display())
-    })?;
-    drop(file);
-    let status = child.wait().context("failed waiting for ssh")?;
-    if !status.success() || bytes == 0 {
-        let _ = fs::remove_file(&tmp_path);
-        let mut err = String::new();
-        if let Some(mut se) = child.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut se, &mut err);
+    let bytes = util::publish_file(&out_path, true, |tmp| {
+        let output = ssh_cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(fs::File::create(tmp)?)
+            .output()
+            .with_context(|| format!("cannot start ssh to pull '{clean}.app'"))?;
+        let bytes = fs::metadata(tmp)?.len();
+        if !output.status.success() || bytes == 0 {
+            bail!(
+                "failed to pull '{clean}.app' (exit {}): {}",
+                output.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
-        bail!(
-            "failed to pull '{clean}.app' (exit {}): {}",
-            status.code().unwrap_or(-1),
-            err.trim()
-        );
-    }
-    fs::rename(&tmp_path, &out_path).with_context(|| {
-        format!(
-            "cannot finalize {} -> {}",
-            tmp_path.display(),
-            out_path.display()
-        )
+        Ok(bytes)
     })?;
     let mut extracted = false;
     if extract {
@@ -378,14 +432,12 @@ fn pull_single_app(
         let bin = std::env::current_exe()
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "hayate".into());
+            .unwrap_or_else(|| "wsm-linux".into());
         let apps_dir = desktop::applications_dir();
-        if let Ok(written) =
-            desktop::export_apps_to_dir(&apps_dir, name, std::slice::from_ref(&clean), &bin)
-        {
-            desktop::refresh_desktop_database(&apps_dir);
-            desktop_file = written.into_iter().next();
-        }
+        let written =
+            desktop::export_apps_to_dir(&apps_dir, name, std::slice::from_ref(&clean), &bin)?;
+        desktop::refresh_desktop_database(&apps_dir);
+        desktop_file = written.into_iter().next();
     }
     Ok((clean, out_path, bytes, desktop_file, extracted))
 }
@@ -486,6 +538,7 @@ pub fn cmd_transfer(ctx: &Ctx, cfg: &Config, cmd: &TransferCmd) -> Result<i32> {
             }
             Ok(0)
         }
+        TransferCmd::Push { name, file, open } => push_file(ctx, cfg, name, file, *open),
         TransferCmd::Pull {
             name,
             app,
@@ -531,7 +584,7 @@ pub fn cmd_transfer(ctx: &Ctx, cfg: &Config, cmd: &TransferCmd) -> Result<i32> {
             let root = dir.clone().unwrap_or_else(default_dir);
             fs::create_dir_all(&root)
                 .with_context(|| format!("cannot create {}", root.display()))?;
-            let apps = sshcmd::list_user_apps(cfg, name)?;
+            let apps = sshcmd::list_guest_apps(cfg, name, true)?;
             let mut pulled = Vec::new();
             let mut failed = Vec::new();
             for app in &apps {
@@ -614,12 +667,29 @@ mod tests {
         assert!(ok_report.is_ok());
         assert_eq!(ok_report.verified.len(), 2);
 
+        fs::remove_file(&mp).unwrap();
+        std::os::unix::fs::symlink("Notes.txt", &mp).unwrap();
+        manifest.write_to(&mp).unwrap();
+        assert_eq!(fs::read(dir.join("Notes.txt")).unwrap(), b"hello");
+        assert!(!mp.is_symlink());
+
+        let mut invalid = loaded.clone();
+        invalid.items[0].name = "../outside".into();
+        invalid.items[1].sha256 = "01234567890é".into();
+        assert_eq!(invalid.verify_dir(&dir).mismatched.len(), 2);
+
         // Tamper with a file to confirm mismatch detection.
         fs::write(dir.join("Notes.txt"), b"HELLO").unwrap();
         let bad_report = loaded.verify_dir(&dir);
         assert!(!bad_report.is_ok());
         assert_eq!(bad_report.mismatched.len(), 1);
         assert_eq!(bad_report.mismatched[0].name, "Notes.txt");
+
+        fs::remove_file(dir.join("Notes.txt")).unwrap();
+        std::os::unix::fs::symlink("manifest.json", dir.join("Notes.txt")).unwrap();
+        assert_eq!(loaded.verify_dir(&dir).missing, ["Notes.txt"]);
+        fs::remove_file(dir.join("Notes.txt")).unwrap();
+        fs::write(dir.join("Notes.txt"), b"hello").unwrap();
 
         // Remove a file to confirm missing detection.
         fs::remove_file(dir.join("Raycast.app.zip")).unwrap();
@@ -652,9 +722,10 @@ mod tests {
         );
         assert_eq!(
             archive_filename("Visual Studio Code"),
-            "Visual_Studio_Code.app.zip"
+            "Visual Studio Code.app.zip"
         );
-        for bad in ["", "   ", "..", ".", "a/b", "a\\b", "foo'bar"] {
+        assert_ne!(archive_filename("A B"), archive_filename("A_B"));
+        for bad in ["", "   ", "..", ".", "a/b", "a\\b", "foo\nbar"] {
             assert!(
                 validate_app_name(bad).is_err(),
                 "expected error for {bad:?}"

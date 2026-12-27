@@ -18,6 +18,8 @@
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -208,6 +210,28 @@ int runner_cli(int argc, char** argv) {
         std::fprintf(stderr, "usage: hayate-engine run --plan PLAN.json [--state FILE] [--events FILE] [--affinity auto|off]\n");
         return 2;
     }
+    const std::string plan_dir = dirname_of(plan_file);
+    const std::string state_file = a.get("state", plan_dir + "/vm-state.json");
+    const std::string lock_file = state_file + ".lock";
+    int lock_fd = ::open(lock_file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lock_fd < 0) {
+        std::fprintf(stderr, "cannot open VM lock: %s\n", std::strerror(errno));
+        return 3;
+    }
+    if (a.has("locked-stdin")) {
+        struct stat expected {}, inherited {};
+        if (::fstat(lock_fd, &expected) || ::fstat(STDIN_FILENO, &inherited) ||
+            !S_ISREG(inherited.st_mode) || expected.st_dev != inherited.st_dev || expected.st_ino != inherited.st_ino) {
+            std::fprintf(stderr, "inherited VM lock does not match %s\n", lock_file.c_str());
+            return 3;
+        }
+        ::close(lock_fd);
+        lock_fd = STDIN_FILENO;
+    }
+    if (::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        std::fprintf(stderr, "VM is already starting or running (lock %s busy)\n", lock_file.c_str());
+        return 3;
+    }
     bool ok = false;
     std::string text = read_file(plan_file, &ok);
     if (!ok) {
@@ -232,8 +256,6 @@ int runner_cli(int argc, char** argv) {
         std::fprintf(stderr, "plan argv[0] is empty\n");
         return 2;
     }
-    std::string plan_dir = dirname_of(plan_file);
-    std::string state_file = a.get("state", plan_dir + "/vm-state.json");
     std::string events_file = a.get("events", plan_dir + "/events.jsonl");
     std::string qemu_log = a.get("qemu-log", plan_dir + "/qemu.log");
     EventLog events{events_file};
@@ -242,48 +264,41 @@ int runner_cli(int argc, char** argv) {
     AffinityRule rule;
     if (aff_mode != "off") parse_affinity(plan, rule);
 
-    // Serialize starts with an advisory lock held for the lifetime of this
-    // supervisor. This closes the race where two presses of "start" check a
-    // stale/absent state file before either engine writes one.
-    const std::string lock_file = state_file + ".lock";
-    int lock_fd = ::open(lock_file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
-    if (lock_fd < 0) {
-        std::fprintf(stderr, "cannot open VM lock: %s\n", std::strerror(errno));
-        return 3;
+    std::string qmp;
+    if (const JsonValue* value = plan.find("qmp"); value && value->is_string()) qmp = value->as_string();
+    if (a.has("locked-stdin") && qmp != plan_dir + "/qmp.sock") {
+        std::fprintf(stderr, "plan belongs to a different VM directory; regenerate it with wsm-linux up\n");
+        return 2;
     }
-    if (::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
-        std::fprintf(stderr, "VM is already starting or running (lock %s busy)\n", lock_file.c_str());
-        ::close(lock_fd);
-        return 3;
-    }
-
-    // Refuse to start twice.
-    if (path_exists(state_file)) {
-        bool ok2 = false;
-        std::string st = read_file(state_file, &ok2);
-        if (ok2) {
-            try {
-                JsonValue sv = json_parse(st);
-                const JsonValue* pidv = sv.find("pid");
-                const JsonValue* stv = sv.find("status");
-                if (pidv && pidv->is_int() && pidv->as_int() > 0 && (!stv || stv->as_string("") != "stopped")) {
-                    pid_t old = static_cast<pid_t>(pidv->as_int());
-                    if (::kill(old, 0) == 0 || errno == EPERM) {
-                        std::fprintf(stderr, "VM is already running (pid %lld, status %s)\n", static_cast<long long>(old),
-                                     stv ? stv->as_string("").c_str() : "?");
-                        return 3;
-                    }
-                }
-            } catch (...) {
+    if (!qmp.empty()) {
+        struct stat file {};
+        if (::lstat(qmp.c_str(), &file) == 0) {
+            if (!S_ISSOCK(file.st_mode)) {
+                std::fprintf(stderr, "refusing to replace non-socket at %s\n", qmp.c_str());
+                return 3;
             }
+            sockaddr_un address {};
+            address.sun_family = AF_UNIX;
+            if (qmp.size() >= sizeof(address.sun_path)) return 2;
+            std::memcpy(address.sun_path, qmp.c_str(), qmp.size() + 1);
+            int probe = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            if (probe < 0 || ::connect(probe, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 || errno != ECONNREFUSED) {
+                std::fprintf(stderr, "QMP socket is in use or inaccessible: %s\n", qmp.c_str());
+                return 3;
+            }
+            ::close(probe);
+            if (::unlink(qmp.c_str()) != 0) {
+                std::fprintf(stderr, "cannot remove stale socket: %s\n", std::strerror(errno));
+                return 3;
+            }
+        } else if (errno != ENOENT) {
+            std::fprintf(stderr, "cannot inspect QMP socket: %s\n", std::strerror(errno));
+            return 3;
         }
     }
-    std::string qmp;
-    if (const JsonValue* q = plan.find("qmp"); q && q->is_string()) qmp = q->as_string();
-    if (!qmp.empty()) ::unlink(qmp.c_str());
 
     // Open log for the child's stderr/stdout.
-    int log_fd = ::open(qemu_log.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    int log_fd = ::open(qemu_log.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (log_fd < 0) {
         std::fprintf(stderr, "cannot open QEMU log %s: %s\n", qemu_log.c_str(), std::strerror(errno));
         return 1;
@@ -393,7 +408,8 @@ int runner_cli(int argc, char** argv) {
         }
         if (!marked_running && !term_sent) {
             const bool vcpus_ready = (stats.pinned_vcpu > 0);
-            const bool qmp_ready = (!qmp.empty() && path_exists(qmp));
+            struct stat socket_info {};
+            const bool qmp_ready = !qmp.empty() && ::lstat(qmp.c_str(), &socket_info) == 0 && S_ISSOCK(socket_info.st_mode);
             if (vcpus_ready || qmp_ready) {
                 marked_running = true;
                 write_state(state_file, "running", plan, ::getpid(), pid, started_at, started_iso, plan_file, -1, -1, 0);
@@ -457,7 +473,8 @@ int runner_cli(int argc, char** argv) {
         ev.end_object();
         events.write_line(ev);
     }
-    if (!qmp.empty()) ::unlink(qmp.c_str());
+    struct stat socket_info {};
+    if (!qmp.empty() && ::lstat(qmp.c_str(), &socket_info) == 0 && S_ISSOCK(socket_info.st_mode)) ::unlink(qmp.c_str());
     if (normal_stop) return 0;
     if (exit_code >= 0 && exit_code != 0) return exit_code;
     if (term_sig > 0) return 128 + term_sig;

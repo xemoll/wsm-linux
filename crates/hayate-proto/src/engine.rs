@@ -1,9 +1,14 @@
 //! Typed wrappers around the C++ `hayate-engine` executable.
 
+use crate::state::{self, VmState};
 use serde_json::Value;
 use std::ffi::OsString;
+use std::fs::File;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -100,6 +105,7 @@ pub struct PlanOptions {
     pub resolution: Option<String>,
     pub vnc: Option<String>,
     pub ssh_port: Option<u16>,
+    pub guest_ssh_port: Option<u16>,
     /// None = engine default (auto); Some(0) off; Some(1) on.
     pub audio: Option<i64>,
     pub audio_backend: Option<String>,
@@ -164,9 +170,14 @@ impl PlanOptions {
         Self::push_str(&mut a, "--gpu", &self.gpu);
         Self::push_str(&mut a, "--resolution", &self.resolution);
         Self::push_str(&mut a, "--vnc", &self.vnc);
-        if let Some(p) = self.ssh_port {
-            a.push("--ssh-port".into());
-            a.push(p.to_string());
+        for (flag, port) in [
+            ("--ssh-port", self.ssh_port),
+            ("--guest-ssh-port", self.guest_ssh_port),
+        ] {
+            if let Some(port) = port {
+                a.push(flag.into());
+                a.push(port.to_string());
+            }
         }
         match self.audio {
             Some(0) => a.push("--audio-off".into()),
@@ -202,7 +213,15 @@ impl PlanOptions {
 }
 
 pub fn plan(opts: &PlanOptions) -> Result<Value, EngineError> {
-    run_json(&opts.to_args())
+    let plan = run_json(&opts.to_args())?;
+    if let Some(port) = opts.guest_ssh_port {
+        if crate::plan_report::guest_ssh_port(&plan) != u64::from(port) {
+            return Err(EngineError::Missing(
+                "guest SSH port mismatch; update hayate-engine alongside wsm-linux".into(),
+            ));
+        }
+    }
+    Ok(plan)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -216,10 +235,11 @@ pub struct RunOptions {
     pub output_log: Option<PathBuf>,
 }
 
-pub fn run_engine_foreground(opts: &RunOptions) -> Result<std::process::ExitStatus, EngineError> {
+fn runner(opts: &RunOptions, lock: File) -> Result<Command, EngineError> {
     let bin = engine_bin_or_err()?;
     let mut cmd = Command::new(bin);
     cmd.arg("run").arg("--plan").arg(&opts.plan_file);
+    cmd.arg("--locked-stdin").stdin(lock);
     if let Some(s) = &opts.state_file {
         cmd.arg("--state").arg(s);
     }
@@ -239,13 +259,86 @@ pub fn run_engine_foreground(opts: &RunOptions) -> Result<std::process::ExitStat
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(log)?;
         let err = file.try_clone()?;
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::from(file))
-            .stderr(Stdio::from(err));
+        cmd.stdout(Stdio::from(file)).stderr(Stdio::from(err));
     }
-    cmd.status().map_err(EngineError::Io)
+    Ok(cmd)
+}
+
+pub fn run_engine_foreground(
+    opts: &RunOptions,
+    lock: File,
+) -> Result<std::process::ExitStatus, EngineError> {
+    runner(opts, lock)?.status().map_err(EngineError::Io)
+}
+
+pub fn start_saved(dir: &Path) -> Result<VmState, String> {
+    if !dir.join("plan.json").is_file() {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        return Err(format!(
+            "no plan.json for '{name}' — run `wsm-linux up {name}` once to prepare it"
+        ));
+    }
+    start_detached(dir, state::lock_stopped(dir)?)
+}
+
+pub fn start_detached(dir: &Path, lock: File) -> Result<VmState, String> {
+    let log = dir.join("runner.log");
+    let opts = RunOptions {
+        plan_file: dir.join("plan.json"),
+        output_log: Some(log.clone()),
+        ..Default::default()
+    };
+    let mut command = runner(&opts, lock).map_err(|err| err.to_string())?;
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("cannot spawn hayate-engine: {err}"))?;
+    drop(command);
+    let began = Instant::now();
+    let reason = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break format!("runner exited with {status}"),
+            Err(err) => break format!("cannot monitor runner: {err}"),
+            Ok(None) => {}
+        }
+        match state::read_state(dir) {
+            Ok(Some(vm)) if vm.launch_ready(dir, child.id()) => {
+                std::thread::spawn(move || child.wait());
+                return Ok(vm);
+            }
+            Err(err) => break err,
+            _ => {}
+        }
+        if began.elapsed() >= Duration::from_secs(6) {
+            break "QEMU did not report readiness within 6s".to_string();
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    };
+    if matches!(child.try_wait(), Ok(None)) {
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGTERM);
+        }
+        std::thread::spawn(move || child.wait());
+    }
+    let tail = File::open(&log)
+        .ok()
+        .and_then(|file| crate::events::read_tail(file, &log, 8, 16 * 1024).ok())
+        .unwrap_or_default();
+    Err(format!(
+        "failed to start: {reason}\n{}\nQEMU log: {}",
+        tail.join("\n"),
+        dir.join("qemu.log").display()
+    ))
 }
 
 pub fn qmp(socket: &Path, command: &str, timeout_ms: Option<u64>) -> Result<Value, EngineError> {
@@ -388,6 +481,7 @@ mod tests {
             resolution: Some("1920x1080".into()),
             vnc: Some(String::new()),
             ssh_port: Some(2223),
+            guest_ssh_port: Some(3022),
             audio: Some(1),
             audio_backend: Some("pipewire".into()),
             audio_device: Some("usb-audio".into()),
@@ -419,6 +513,7 @@ mod tests {
             ("--gpu", "vmware-svga"),
             ("--vnc", ""),
             ("--ssh-port", "2223"),
+            ("--guest-ssh-port", "3022"),
             ("--cache", "none"),
             ("--aio", "io_uring"),
             ("--disk-bus", "virtio"),

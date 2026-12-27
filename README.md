@@ -6,10 +6,15 @@
 
 ## Что изменилось в 0.1.0
 
+**Версия в `main` остаётся 0.1.0.** Новые функции ниже доступны при сборке из `main`. Ранее опубликованные архивы и тег `v0.1.0` не заменялись.
+
 - Основная команда — `wsm-linux`. `make install` также устанавливает ссылку `hayate`. Папки данных и настроек, переменные `HAYATE_*`, имена вспомогательных программ и профилей остались прежними. Переносить ВМ не нужно.
-- Панель не блокирует ввод при опросе хоста. Для запуска используйте `wsm-linux tui`.
+- В `wsm-linux tui` нажмите `A` для поиска приложений, `Enter` для запуска или `F2` для создания ярлыка в меню Linux. Запуск ВМ, копирование диска и запросы к гостю выполняются в фоне.
+- `P` и `R` приостанавливают и возобновляют исполнение ВМ без перезагрузки. `Space` останавливает только обновление данных интерфейса.
+- `V` открывает рабочий стол с запуском или возобновлением ВМ. `S` запрашивает выключение у гостя. Завершение QEMU (`x`, `K`) и удаление ВМ (`d`) требуют явного подтверждения клавишей `y`.
+- `wsm-linux start` работает и без демона. Клонирование и изменения дисков требуют остановленной ВМ. Перед отправкой сигнала проверяется, что PID всё ещё принадлежит выбранной ВМ.
 - Файлы OVMF скачиваются параллельно. Для новых загрузок из закреплённой ревизии OSX-KVM проверяется SHA-256. Пользовательские образы и старый кэш OpenCore не сверяются с этой ревизией. Для обновления используйте `wsm-linux setup opencore --force` и `wsm-linux setup ovmf --force`.
-- Recovery учитывает выбранный продукт и метаданные образа. Старый кэш без метки продукта потребует повторной загрузки. Чтобы сохранить несколько версий, укажите отдельные каталоги через `--out`.
+- Если загрузка Recovery оборвётся, повторите ту же команду: проверенные блоки сохраняются. Используйте разные каталоги `--out` для разных версий macOS.
 
 ## Как проверить готовый архив
 
@@ -29,17 +34,16 @@ cd wsm-linux-0.1.0-x86_64-linux
 
 | | Что даёт |
 |---|---|
-| **Горячий путь на C++23** | `probe → plan` — это один бинарь `hayate-engine` без рантайма Rust: `plan` ≈ **19 мкс**, сериализация плана в JSON ≈ **11 мкс**, копирование argv из 67 аргументов < **1 мкс** (замер на Ryzen 5 5600). |
-| **Точная привязка vCPU** | Движок после старта QEMU обходит `/proc/<pid>/task`, находит потоки `CPU n/KVM` и iothread-потоки и закрепляет их через `sched_setaffinity` по профилю (`vcpu`, `split`, `none`). |
-| **Профили под задачу** | `kaze` (баланс, по умолчанию), `hayate` (максимум: каждый vCPU + iothread на своё ядро, SMT), `shizuku` (экономичный: меньше vCPU и памяти). |
+| **Планирование на C++23** | `hayate-engine` собирает сведения о хосте и строит план QEMU. Измерить время планирования на своём компьютере можно через `wsm-linux bench`. |
+| **Привязка vCPU** | Движок распределяет vCPU по физическим ядрам. Профиль `hayate` дополнительно выделяет доступные потоки для эмулятора и ввода-вывода. |
 | **Память** | Автовыбор `memory-backend-file` с 2 MiB hugepages, если пул достаточен, иначе обычный анонимный `-m`; предупреждения и подсказки в `doctor`/`plan`. |
-| **Диск и I/O** | `cache=none` + `aio=io_uring` на ≥ 1 GiB образах, автоматический откат на `io_uring` → `threads`, если ядро/контейнер не даёт `io_uring`; `unsafe`/`writeback` по выбору. |
+| **Диск и I/O** | По умолчанию `cache=writeback` и `aio=threads`. Для других режимов используйте `--cache` и `--aio`. Не используйте `unsafe` для ценных данных. |
 | **CPU** | Готовая модель `Skylake-Client,-hle,-rtm,kvm=on,vendor=GenuineIntel,...` с флагами, нужными macOS, плюс режим `host`. |
-| **Провижининг** | Скачивание recovery-образа Apple с проверкой RSA-подписи chunklist (порт OpenCorePkg `macrecovery`), OpenCore и OVMF — с закреплённого коммита OSX-KVM и проверкой размера. |
-| **Управление** | Фоновый демон `hayated` (JSON-RPC по приватному Unix-сокету), CLI `wsm-linux` с `--json` на каждой команде, TUI-дашборд `hayate-tui`, `wsm-linux doctor` (15 проверок хоста с готовыми `fix`). |
-| **Интеграция с гостем** | `wsm-linux share` (WebDAV: монтируется в Finder как `http://10.0.2.2:8080`), `ssh`, `apps`, `open`, `clipboard`, `screenshot`. |
-| **Надёжность** | Атомарная запись `plan.json`, state-файл с PID, события в `events.jsonl`, корректная обработка SIGINT/SIGTERM, `wsm-linux stop` с SIGTERM → SIGKILL, откат на SIGKILL при таймауте. |
-| **Проверяемость** | Юнит-тесты движка (C++), 303 теста Rust-воркспейса, сквозной `scripts/e2e.sh` с поддельным QEMU (план → запуск → метрики → остановка → демон), CI на GitHub Actions. |
+| **Провижининг** | Скачивание recovery-образа Apple с проверкой RSA-подписи chunklist (порт OpenCorePkg `macrecovery`), OpenCore и OVMF — с закреплённого коммита OSX-KVM и проверкой SHA-256 при загрузке. |
+| **Управление** | CLI `wsm-linux`, TUI `hayate-tui`, диагностика `doctor`, необязательный демон `hayated` с приватным Unix-сокетом. |
+| **Интеграция с гостем** | Рабочий стол по VNC, SSH, поиск приложений, XDG-ярлыки, буфер обмена, снимки экрана, передача файлов и WebDAV. |
+| **Надёжность** | Атомарная запись плана и состояние в `vm-state.json`, журнал `events.jsonl`, блокировка запуска и обслуживания диска. `shutdown` запрашивает выключение гостя без принудительной остановки. |
+| **Проверяемость** | Юнит-тесты движка (C++), тесты Rust-воркспейса, сквозной `scripts/e2e.sh` с поддельным QEMU (план → запуск → метрики → остановка → демон), CI на GitHub Actions. |
 
 ## Состав репозитория
 
@@ -65,7 +69,7 @@ docs/                    ARCHITECTURE.md, PERFORMANCE.md, SETUP-MACOS.md, PROTOC
 - **QEMU ≥ 8.2.2** (`qemu-system-x86_64`; в старых 7.x ряд аргументов macOS не принимается);
 - `qemu-img`, `dmg2img`, `openssh`, `curl`, `python3` (для e2e);
 - для сборки: CMake ≥ 3.20, компилятор с C++23 (GCC 13+ / Clang 17+), Rust stable, cargo;
-- свободно ≥ 8 GiB RAM и ~64 GiB на диске;
+- для гостя с 8 GiB RAM планировщик рассчитывает на 10 GiB доступной памяти хоста; предусмотрите место под диск ВМ, прошивку и Recovery;
 - **NVIDIA GPU не ускоряет macOS** (нет современных драйверов): wsm-linux использует `vmware-svga` + VNC.
 
 ### Arch / Omarchy
@@ -97,7 +101,7 @@ make dist            # исходники, сборка x86-64 и SHA256SUMS в 
 
 ## Перед запуском
 
-В сборке нет ключа Apple SMC. Для новых планов задайте собственный `WSM_OSK` (64 байта без запятых) в окружении запускающего процесса. В Bash: `read -rs -p 'OSK: ' WSM_OSK; export WSM_OSK`. Для `wsm-linux start` переменная нужна самому `hayated`, а не только клиенту. Не отправляйте ключ, старые планы, журналы или снимки списка процессов в issues. Значение видно в аргументах работающего QEMU. Новые планы сохраняют только подстановку `${WSM_OSK}`.
+В сборке нет ключа Apple SMC. Для новых планов задайте собственный `WSM_OSK` (64 байта без запятых) в окружении запускающего процесса. В Bash: `read -rs -p 'OSK: ' WSM_OSK; export WSM_OSK`. Для `up`, автономного `start` и запуска из TUI переменная нужна в окружении программы. Если `start` использует запущенный `hayated`, она нужна в окружении демона. Ярлыки не содержат ключ: оболочка рабочего стола не обязательно наследует переменные вашего терминала. Не отправляйте ключ, старые планы, журналы или снимки списка процессов в issues. Значение видно в аргументах работающего QEMU. Новые планы сохраняют только подстановку `${WSM_OSK}`.
 
 `up --detach` подтверждает запуск процесса QEMU, а не готовность macOS. Если установка возвращается в Recovery при NVMe, попробуйте `--disk-bus sata` (по умолчанию AHCI). Не меняйте контроллер работающей ВМ. При сбое проверьте `wsm-linux logs macos --kind qemu` и `wsm-linux doctor`. Не используйте `--cache unsafe` для ценных данных.
 
@@ -110,26 +114,48 @@ bash scripts/install-deps-arch.sh && make && sudo make install
 # 2. проверка хоста (покажет, что чинить)
 wsm-linux doctor
 
-# 3. включить KVM ignore_msrs=1 (обязательно на AMD) и, по желанию, пул hugepages
-sudo wsm-linux tune --apply
-sudo wsm-linux tune --apply --hugepages 8192
-# если tune сообщил, что ignore_msrs ещё не активен — перезагрузитесь
+# 3. посмотреть рекомендуемые настройки хоста без изменения системы
+wsm-linux tune
+# если doctor указывает проблему с ignore_msrs, см. docs/SETUP-MACOS.md
 
 # 4. ассеты: OpenCore (+ OVMF, если edk2-ovmf не установлен) и восстановительный образ
 wsm-linux setup opencore
 wsm-linux setup recovery --product sonoma
 
-# 5. диск и запуск установщика macOS (VNC-адрес печатается в логе/QMP)
+# 5. создать новый диск, запустить установщик и открыть окно VNC
 wsm-linux disk create macos --size 64G
-wsm-linux up macos --install
+wsm-linux up macos --install --detach
+wsm-linux view macos
 
-# 6. после установки macOS — обычная загрузка
-wsm-linux up macos
+# 6. после установки и выключения гостя — обычная загрузка без Recovery
+wsm-linux up macos --detach
+wsm-linux view macos
 ```
 
 Пошаговая установка macOS внутри гостя (Remote Login, авторизация SSH-ключа, VNC, WebDAV, хелперы) — в [docs/SETUP-MACOS.md](docs/SETUP-MACOS.md).
 
-Установка демона (необязательно):
+### Повседневная работа
+
+Если обычный план уже сохранён, `wsm-linux view macos --start` откроет рабочий стол одной командой. Выключенная ВМ запустится, приостановленная продолжит работу. Нужны VNC в плане и клиент, например TigerVNC. SSH для этого не требуется. Без `--start` команда не меняет состояние ВМ.
+
+После настройки Remote Login и SSH-ключа в госте:
+
+```bash
+wsm-linux apps macos --search terminal      # включая системные утилиты
+wsm-linux apps macos --user-only            # /Applications и ~/Applications
+wsm-linux open macos --start --wait 120 --view "TextEdit"
+wsm-linux desktop export macos --app Safari
+wsm-linux transfer push macos ~/Downloads/Example.dmg --open
+wsm-linux pause macos
+wsm-linux status macos --qmp
+wsm-linux resume macos
+```
+
+Для выключения используйте меню macOS или `wsm-linux shutdown macos`. Команда отправляет запрос ACPI, а не ждёт завершения работы. Проверьте окно гостя и `wsm-linux status macos`. Команда `stop` и `Ctrl-C` при запуске в терминале завершают QEMU: несохранённые данные можно потерять.
+
+`open --start` запускает сохранённый план или продолжает приостановленную ВМ и ждёт SSH. `--view` открывает весь рабочий стол гостя при использовании VNC, не отдельное окно приложения. `transfer push` передаёт обычный файл в `~/Downloads` гостя без перезаписи. `--open` открывает только `.dmg`, `.pkg` или `.app.zip`; установку подтверждаете вы.
+
+**Необязательный демон.** Если требуется запуск через RPC, настройте окружение сервиса. Команду `start` выполняйте для выключенной ВМ с сохранённым планом.
 
 ```bash
 mkdir -p ~/.config/systemd/user
@@ -142,36 +168,48 @@ wsm-linux start macos    # старт через демон (план долже
 
 | Профиль | vCPU | Память | Привязка | Когда |
 |---|---|---|---|---|
-| `kaze` (疾風, ветер) | все физические ядра | 8 GiB | vCPU по ядрам, SMT-потоки эмуляции | по умолчанию, баланс |
-| `hayate` (疾風, шквал) | все потоки | 8 GiB | каждый vCPU и iothread на отдельный поток | максимум производительности |
-| `shizuku` (雫, капля) | 4 | 4 GiB | компактная | ноутбук / занятый десктоп |
+| `kaze` | по одному на физическое ядро | до 8 GiB | только vCPU | по умолчанию |
+| `hayate` | как `kaze`, без SMT по возможности оставляет ядро хосту | до 8 GiB | vCPU и служебные потоки | длительные нагрузки |
+| `shizuku` | до 2 | до 4 GiB | только vCPU | экономия ресурсов |
+
+В таблице указаны автоматические значения без `--cpus` и `--memory`. При создании плана движок оставляет 2 GiB доступной памяти хосту. Если свободной памяти мало, закройте лишние программы и пересоздайте план через `up`: `start` повторяет сохранённые параметры.
 
 ## Команды CLI
 
-Все команды поддерживают глобальный `--json` (машиночитаемый вывод). Флаги `plan`/`up`: `--profile --cpus --memory --install --disk --opencore --ovmf-code --ovmf-vars --base-system --qemu-bin --gpu --vnc --ssh-port --audio-on --audio-off --hugepages --no-hugepages --cache --aio --disk-bus --cpu-model --osk --extra-arg`.
+Для машиночитаемого вывода используйте `--json` (не для интерактивных режимов). Флаги `plan`/`up`: `--profile --cpus --memory --install --disk --opencore --ovmf-code --ovmf-vars --base-system --qemu-bin --gpu --vnc --ssh-port --audio-on --audio-off --hugepages --no-hugepages --cache --aio --disk-bus --cpu-model --osk --extra-arg`.
 
 | Команда | Назначение |
 |---|---|
-| `wsm-linux doctor` | 15 проверок хоста (CPU/KVM/ignore_msrs/QEMU/OVMF/OpenCore/память/диск/GPU/звук), код 1 при `fail` |
+| `wsm-linux doctor` | Проверки хоста (CPU/KVM/ignore_msrs/QEMU/OVMF/OpenCore/память/диск/GPU/звук), код 1 при `fail` |
 | `wsm-linux plan [name] [флаги] [--explain]` | план запуска: QEMU argv, топология, привязка, предупреждения; `--explain` добавляет подсказки оптимизации/безопасности; `--json` |
 | `wsm-linux plan-audit <plan.json> [--diff old.json]` | аудит сохранённого `plan.json` (фичи, подсказки, сравнение с базовым планом) без запуска движка; `--json` |
 | `wsm-linux up <name> [флаги] [--detach]` | создать план и загрузить VM (в foreground с обработкой Ctrl-C, либо detached) |
-| `wsm-linux start <name>` / `stop <name> [--timeout 15]` | старт/остановка через `hayated` (stop работает и без демона, по PID из state) |
+| `wsm-linux start <name>` | запуск сохранённого плана через `hayated` или локально, если сервис не запущен |
+| `wsm-linux shutdown <name>` | запрос выключения гостевой ОС без перехода к принудительной остановке |
+| `wsm-linux stop <name> [--timeout 15]` | завершение QEMU через SIGTERM, после таймаута — SIGKILL |
+| `wsm-linux pause <name>` / `resume <name>` | пауза и продолжение через QMP; память остаётся выделенной |
+| `wsm-linux view <name> [--start] [--size 1280x720] [--fullscreen]` | открыть экран гостя, при желании запустить или возобновить ВМ; для TigerVNC можно задать размер окна |
+| `wsm-linux install status <name> [--sample-s 3]` / `install guide <name>` | оценка роста файла QCOW2, не процент установки macOS; памятка по настройке |
 | `wsm-linux status [name] [--qmp]` | состояние, RSS/потоки/CPU-время QEMU, живой QMP-статус; без имени — список |
 | `wsm-linux list` | таблица VM |
 | `wsm-linux logs <name> [--kind serial\|qemu\|runner\|events] [-n N] [-f]` | хвост логов |
-| `wsm-linux disk create <name> [--size 64G] [--force]` / `resize <name> <size>` / `info <name>` | qcow2-диски (`resize` не даёт растить работающую VM) |
+| `wsm-linux disk create <name> [--size 64G] [--force]` / `resize <name> --size +8G` / `info <name>` / `compact <name>` | управление локальным диском qcow2; `--force` заменяет диск и его содержимое |
+| `wsm-linux snapshot <name> list` / `create <tag>` / `restore <tag>` / `delete <tag>` | внутренние снимки qcow2; восстановление отменяет последующие изменения диска |
 | `wsm-linux setup verify [--dir DIR]` | без сети проверить подпись `.chunklist` и каждый блок `.dmg`; не проверяет сконвертированный `.img` |
 | `wsm-linux setup recovery [--product sonoma] [--out DIR] [--no-convert] [--force]` | скачать recovery + проверить chunklist, сконвертировать в `BaseSystem.img` |
 | `wsm-linux setup opencore [--from-file FILE\|--from-efi DIR\|--from-url URL] [--skip-ovmf] [--force]` | OpenCore.qcow2 (+ OVMF) |
 | `wsm-linux setup ovmf [--force]` | только OVMF |
 | `wsm-linux tune [--apply] [--hugepages MiB]` | показать/применить `ignore_msrs=1` и пул hugepages |
 | `wsm-linux share [ROOT] [--bind ADDR] [--port PORT] [--read-only] [--user U --password P]` | WebDAV-шаринг папки хоста гостю (`http://10.0.2.2:<port>/`) |
-| `wsm-linux ssh <name> [-- команда...]` / `apps` / `open` / `clipboard get\|set` / `screenshot -o file.png` | управление гостем по SSH |
+| `wsm-linux ssh <name> [-- команда...]` / `apps <name>` / `open <name> <app>` / `clipboard <name> get\|set` / `screenshot <name> -o file.png` | управление гостем по SSH |
 | `wsm-linux bench [--iterations N]` | микробенчмарки движка |
 | `wsm-linux config show\|path\|init [--force]` | конфигурация и пути |
 
-Примеры JSON-вывода: `wsm-linux doctor --json` → `{ready, summary:{ok,warn,fail,info,total}, checks:[{id,title,status,detail,fix?}]}`; `wsm-linux plan demo --json` → объект плана с `argv`, `qmp`, `vnc`, `affinity`, `errors`, `warnings`; `wsm-linux status --json` → массив или `{vm, metrics, qmp, qmp_error}`.
+Перед изменением диска или снимков остановите ВМ. Команды `disk` и `snapshot` управляют только файлом `disk.qcow2` в каталоге этой ВМ. Если сохранённый план использует другой путь (`up --disk`), команды откажутся от операции. `install status`, `watch` и `report` учитывают диск из плана.
+
+В `wsm-linux doctor --json` поле `ready` означает отсутствие критических ошибок хоста. `boot_prerequisites_met` дополнительно требует настроенного OSK, OVMF и OpenCore. `install_media_present` показывает наличие непустого образа установки. Ни одно из этих полей не подтверждает загрузку macOS.
+
+Примеры JSON-вывода: `wsm-linux plan demo --json` → объект плана с `argv`, `qmp`, `vnc`, `affinity`, `errors`, `warnings`; `wsm-linux status --json` → массив или `{vm, metrics, qmp, qmp_error}`.
 
 Коды возврата: `0` — успех; `1` — ошибка выполнения, ошибки плана (`errors` непусты) или `doctor` с `fail`, либо `status --qmp` при недоступном QMP.
 
@@ -228,7 +266,7 @@ wsm-linux keys shortcuts spotlight                       # шпаргалка ma
 
 `hayate-engine qmp --socket <qmp.sock> send-key --keys shift,h --hold-ms 12` поддерживает `--hold-ms` (0..1000). В C++ движке добавлены `keyboard.hpp/cpp` (разбор аккордов, JSON `send-key`/`input-send-event`, HMP, US-раскладка для текста) и тесты `hayate-keyboard-tests`. Подробности — в [docs/KEYBOARD.md](docs/KEYBOARD.md).
 
-TUI (`hayate-tui`) разделён на переиспользуемую библиотеку `hayate_tui` (`app`, `model`, `input`, `charts`, `data`, `actions`, `theme`, `ui/*`, `lib.rs`) и тонкий бинарник (`main.rs` — только цикл событий). Шесть вкладок: VMs, Monitor, Events, Logs, Share, Help. Глобальные клавиши: `1`–`6`, `Tab`/`Shift-Tab`, `?`, `:`, `/`, `f`, `o`, `Space`, `r`, `e`, `m`, `l`, `s`, `x`, `K`, `c`, `d`, `v`, `p`, `q`; на VMs — `j`/`k`/стрелки, `g`/`G`/Home/End, PgUp/PgDn, Enter; в Logs — `[`/`]` для смены файла; в Events — `a` для смены области. Полный справочник — в [docs/TUI.md](docs/TUI.md).
+В `wsm-linux tui` выберите ВМ стрелками. `s` — запуск, `S` — запрос выключения, `v` — подключение к VNC, `V` — рабочий стол с автозапуском, `p` — интерактивный SSH, `A` — приложения, `P`/`R` — пауза и продолжение ВМ, `?` — справка. Полный справочник — в [docs/TUI.md](docs/TUI.md).
 
 ## Качество и проверки
 
@@ -242,11 +280,11 @@ TUI (`hayate-tui`) разделён на переиспользуемую биб
 
 ## Ограничения и честность проверки
 
-- Реальная загрузка macOS не проверялась; проверено: юнит-тесты движка и Rust (включая 34 раскладки и клавиатурные команды), e2e с поддельным QEMU (запуск/остановка `hayate-engine run`, события, состояние, метрики, демон). Для настоящего macOS нужен QEMU ≥ 8.2.2 на хосте.
-- `hayate-tui` собирается и проходит модульные и интеграционные тесты рендеринга (через `TestBackend`, без TTY) + 3 процессных теста бинарника (non-TTY guard, `--help`/`--version`, ошибки аргументов); требуется терминал не меньше 60×16, при закрытии TTY или сигналах TERM/INT/HUP терминал корректно восстанавливается.
+- На Linux проверены загрузка и верификация Sonoma Recovery, конвертация в IMG, управление пустой QEMU с KVM и подключение TigerVNC. Тесты гостевых команд используют подставной SSH. Установка и загрузка настоящей macOS, Xcode и Simulator не проверялись.
+- `hayate-tui` собирается и проходит модульные и интеграционные тесты рендеринга (через `TestBackend`, без TTY) и процессные тесты бинарника (non-TTY guard, `--help`/`--version`, ошибки аргументов); требуется терминал не меньше 60×16, при закрытии TTY или сигналах TERM/INT/HUP терминал корректно восстанавливается.
 - `wsm-linux plan-audit` и `wsm-linux plan --explain` работают офлайн с `plan.json`; `wsm-linux keys` при ошибке в `--layout` завершается с кодом 1 и подсказкой, а не молча подставляет `en-us`. Закрытый stdout в пайпах завершает CLI штатно (SIGPIPE), без panic.
 - WebDAV-сервер проверен интеграционными тестами (включая блокировки и path traversal); блокировки хранятся в памяти, без ETag/Range.
-- NVIDIA GPU: аппаратного ускорения графики macOS нет, используется `vmware-svga` + VNC.
+- Нет обещаний аппаратного ускорения Metal, отдельных окон приложений или фиксированной частоты кадров. Скорость загрузки зависит от сети и серверов источника.
 - `ignore_msrs=1` на AMD обязателен; после `wsm-linux tune --apply` может понадобиться перезагрузка.
 
 ## Документация

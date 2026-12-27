@@ -84,7 +84,7 @@ const GLOBAL_KEYS: &[(&str, &str)] = &[
     (":", "open the command palette"),
     ("Esc", "clear search, cancel dialog, or close help"),
     ("q", "quit wsm-linux TUI"),
-    ("Ctrl+C", "quit immediately, even from dialogs"),
+    ("Ctrl+C", "quit from any dialog, finishing pending VM work"),
     ("r", "refresh VM list and metrics now"),
     ("Space", "pause / resume automatic refresh"),
     ("/", "search VMs (filters list, events and share)"),
@@ -118,7 +118,9 @@ const TAB_LOCAL_KEYS: &[(&str, &str)] = &[
     ("PgUp / PgDn", "page through VMs or scroll text by a screen"),
     ("Enter", "start selected VM (VMs tab)"),
     ("s", "start selected VM in the background"),
-    ("x", "stop selected VM gracefully (SIGTERM)"),
+    ("P / R", "pause / resume selected VM (keeps its RAM)"),
+    ("S", "ask guest OS to shut down (ACPI, never forces exit)"),
+    ("x", "terminate QEMU (SIGTERM, asks first; may lose work)"),
     ("K", "kill selected VM immediately (SIGKILL, asks first)"),
     ("c", "clone selected VM (asks for a new name)"),
     (
@@ -126,7 +128,12 @@ const TAB_LOCAL_KEYS: &[(&str, &str)] = &[
         "delete selected VM (asks first; refuses while running)",
     ),
     ("v", "open selected VM display with the VNC viewer"),
+    ("V", "start or resume the VM and open its desktop"),
     ("p", "open SSH connection to selected VM"),
+    (
+        "A / :apps",
+        "search apps · Enter opens · F2 creates a Linux shortcut",
+    ),
     ("a", "toggle Events scope: selected VM ↔ all VMs"),
     (
         "] / [ or t",
@@ -135,7 +142,7 @@ const TAB_LOCAL_KEYS: &[(&str, &str)] = &[
 ];
 
 const INPUT_KEYS: &[(&str, &str)] = &[
-    ("Enter", "submit dialog"),
+    ("Enter", "submit input; y confirms destructive actions"),
     ("Esc", "cancel dialog"),
     ("← / →", "move cursor one character"),
     ("Ctrl+← / Ctrl+→ or Alt+← / Alt+→", "jump by word"),

@@ -75,7 +75,10 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
     p.host_mem_total_mib = h.mem_total_kib / 1024;
     p.host_mem_available_mib = h.mem_available_kib / 1024;
     p.ssh_port = s.ssh_port;
-    p.vnc = s.vnc;
+    p.guest_ssh_port = s.guest_ssh_port;
+    if (p.ssh_port < 1 || p.ssh_port > 65535 || p.guest_ssh_port < 1 || p.guest_ssh_port > 65535) {
+        p.errors.push_back("host and guest SSH ports must be in 1..65535");
+    }
     p.gpu = s.gpu;
     p.disk_bus = s.disk_bus;
 
@@ -148,9 +151,8 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
     const uint64_t host_reserve_mib = 2048;
     const uint64_t avail_mib = h.mem_available_kib / 1024;
     const uint64_t total_mib = h.mem_total_kib / 1024;
-    uint64_t cap_mib = 0;
-    if (avail_mib > host_reserve_mib) cap_mib = avail_mib - host_reserve_mib;
-    if (total_mib > host_reserve_mib) cap_mib = std::min(cap_mib == 0 ? total_mib - host_reserve_mib : cap_mib, total_mib - host_reserve_mib);
+    const uint64_t usable_mib = std::min(avail_mib, total_mib);
+    uint64_t cap_mib = usable_mib > host_reserve_mib ? usable_mib - host_reserve_mib : 0;
     if (cap_mib >= 1024) cap_mib = (cap_mib / 256) * 256; // 256 MiB grain, also 2 MiB hugepage aligned
     if (cap_mib < 1024) {
         p.errors.push_back(fmt("not enough available memory: %llu MiB available, 2048 MiB is reserved for the host", static_cast<unsigned long long>(avail_mib)));
@@ -384,7 +386,7 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
     a.push_back("-device"); a.push_back("ide-hd,bus=sata.2,drive=OpenCoreBoot,bootindex=1");
     if (!s.base_system.empty()) {
         a.push_back("-drive");
-        a.push_back("id=BaseSystem,if=none,format=raw,file=" + s.base_system);
+        a.push_back("id=BaseSystem,if=none,snapshot=on,format=raw,file=" + s.base_system);
         a.push_back("-device"); a.push_back("ide-hd,bus=sata.3,drive=BaseSystem");
     }
     const char* l2_cache = is_hayate ? "32M" : (is_shizuku ? "8M" : "16M");
@@ -425,8 +427,9 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
         a.push_back("-display"); a.push_back("sdl,gl=off");
     } else {
         a.push_back("-display"); a.push_back("none");
-        if (!s.vnc.empty()) {
-            a.push_back("-vnc"); a.push_back(s.vnc);
+        p.vnc = s.vnc;
+        if (!p.vnc.empty()) {
+            a.push_back("-vnc"); a.push_back(p.vnc);
         } else {
             p.warnings.push_back("VNC disabled; there is no graphical console");
         }
@@ -460,7 +463,7 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
         }
     }
     a.push_back("-netdev");
-    a.push_back(fmt("user,id=net0,hostfwd=tcp:127.0.0.1:%d-:22", p.ssh_port));
+    a.push_back(fmt("user,id=net0,hostfwd=tcp:127.0.0.1:%d-:%d", p.ssh_port, p.guest_ssh_port));
     a.push_back("-device");
     a.push_back("virtio-net-pci,netdev=net0,id=net0,mac=" + mac_from_name(p.name));
     a.push_back("-serial"); a.push_back("file:" + s.vm_dir + "/serial.log");
@@ -489,7 +492,7 @@ std::string plan_to_json(const Plan& p) {
     w.kv("disk_bus", p.disk_bus).kv("gpu", p.gpu).kv("resolution", p.resolution).kv("display", p.display).kv("vnc", p.vnc);
     w.kv("keymap", p.keymap).kv("mouse", p.mouse);
     w.kv("audio", p.audio).kv("audio_backend", p.audio_backend).kv("audio_device", p.audio_device);
-    w.kv("ssh_port", p.ssh_port).kv("qmp", p.qmp_socket);
+    w.kv("ssh_port", p.ssh_port).kv("guest_ssh_port", p.guest_ssh_port).kv("qmp", p.qmp_socket);
     w.kv("hostfwd_bind", p.ssh_hostfwd_bind);
     w.key("affinity").begin_object();
     w.kv("mode", p.affinity_mode);
@@ -543,7 +546,12 @@ PlanSpec spec_from_args(const Args& a) {
     s.gpu = a.get("gpu", "vmware-svga");
     s.resolution = a.get("resolution", "1920x1080");
     s.vnc = a.has("vnc") ? a.get("vnc") : "127.0.0.1:0";
-    if (parse_i64(a.get("ssh-port", "2222"), v)) s.ssh_port = static_cast<int>(v);
+    auto port = [](const std::string& value) {
+        int64_t parsed = 0;
+        return parse_i64(value, parsed) && parsed > 0 && parsed <= 65535 ? static_cast<int>(parsed) : 0;
+    };
+    s.ssh_port = port(a.get("ssh-port", "2222"));
+    s.guest_ssh_port = port(a.get("guest-ssh-port", "22"));
     if (a.has("audio-on")) s.audio = 1;
     else if (a.has("audio-off")) s.audio = 0;
     s.audio_backend = a.get("audio-backend", "auto");

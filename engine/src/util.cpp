@@ -166,6 +166,10 @@ std::string shell_capture(const std::string& cmd, int* exit_code) {
 std::string run_capture_line(const std::vector<std::string>& argv, int* exit_code, int timeout_ms) {
     if (exit_code) *exit_code = -1;
     if (argv.empty() || timeout_ms < 0) return {};
+    std::vector<char*> args;
+    args.reserve(argv.size() + 1);
+    for (const auto& arg : argv) args.push_back(const_cast<char*>(arg.c_str()));
+    args.push_back(nullptr);
     int fds[2];
     if (::pipe2(fds, O_CLOEXEC) != 0) return {};
     pid_t pid = ::fork();
@@ -185,10 +189,6 @@ std::string run_capture_line(const std::vector<std::string>& argv, int* exit_cod
         ::dup2(fds[1], STDOUT_FILENO);
         ::close(fds[0]);
         ::close(fds[1]);
-        std::vector<char*> args;
-        args.reserve(argv.size() + 1);
-        for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
-        args.push_back(nullptr);
         ::execvp(args[0], args.data());
         ::_exit(127);
     }
@@ -196,13 +196,13 @@ std::string run_capture_line(const std::vector<std::string>& argv, int* exit_cod
     ::close(fds[1]);
 
     std::string out;
+    bool line_complete = false;
     bool timed_out = false;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (true) {
         auto now = std::chrono::steady_clock::now();
         if (now >= deadline) { timed_out = true; break; }
-        int remain = static_cast<int>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        int remain = static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count());
         struct pollfd pfd { fds[0], POLLIN, 0 };
         int pr = ::poll(&pfd, 1, remain);
         if (pr < 0) {
@@ -213,9 +213,12 @@ std::string run_capture_line(const std::vector<std::string>& argv, int* exit_cod
         char buf[4096];
         ssize_t n = ::read(fds[0], buf, sizeof buf);
         if (n > 0) {
-            out.append(buf, static_cast<size_t>(n));
-            if (out.size() > 65536) out.resize(65536);
-            if (out.find('\n') != std::string::npos) break;
+            if (!line_complete) {
+                std::string_view chunk(buf, static_cast<size_t>(n));
+                auto end = chunk.find_first_of("\r\n");
+                out.append(chunk.substr(0, std::min(end, 65536 - out.size())));
+                line_complete = end != std::string_view::npos || out.size() == 65536;
+            }
         } else if (n == 0) {
             break;
         } else if (errno != EINTR) {
@@ -223,21 +226,21 @@ std::string run_capture_line(const std::vector<std::string>& argv, int* exit_cod
         }
     }
     ::close(fds[0]);
-    if (timed_out) {
-        ::kill(-pid, SIGKILL);
-        ::kill(pid, SIGKILL);
-        int st = 0;
-        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-        if (exit_code) *exit_code = 124;
-        return {};
+    int status = 0;
+    while (!timed_out && std::chrono::steady_clock::now() < deadline) {
+        pid_t result = ::waitpid(pid, &status, WNOHANG);
+        if (result == pid) {
+            if (exit_code && WIFEXITED(status)) *exit_code = WEXITSTATUS(status);
+            return out;
+        }
+        if (result < 0 && errno != EINTR) return {};
+        if (result == 0) ::poll(nullptr, 0, 1);
     }
-    int st = 0;
-    while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    if (exit_code) *exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-    auto nl = out.find_first_of("\r\n");
-    if (nl != std::string::npos) out.resize(nl);
-    while (!out.empty() && (out.back() == '\r' || out.back() == '\n')) out.pop_back();
-    return out;
+    ::kill(-pid, SIGKILL);
+    ::kill(pid, SIGKILL);
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (exit_code) *exit_code = 124;
+    return {};
 }
 
 bool find_in_path(const std::string& name, std::string& out_path) {

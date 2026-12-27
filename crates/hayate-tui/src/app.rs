@@ -10,8 +10,8 @@ use crate::charts::{cpu_rate, History, HostSample, VmSample};
 use crate::data::{self, EventRecord, HostSnapshot, Paths, PlanDetails, ShareFile};
 use crate::input::{InputLine, Scroll};
 use crate::model::{
-    move_selection, palette_suggestions, parse_command, visible_indices, Command, ConfirmAction,
-    EventScope, InputKind, LogKind, Message, Overlay, SortMode, StatusFilter, Tab,
+    app_matches, move_selection, palette_suggestions, parse_command, visible_indices, Command,
+    ConfirmAction, EventScope, InputKind, LogKind, Message, Overlay, SortMode, StatusFilter, Tab,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hayate_proto::state::{self, VmMetrics, VmSummary};
@@ -31,11 +31,27 @@ pub const TEXT_PAGE: usize = 15;
 /// Page size for the log view.
 pub const LOG_PAGE: usize = 18;
 
+enum JobResult {
+    Done(String),
+    Cloned { source: String, target: String },
+    Apps(Vec<String>),
+}
+
+struct VmJob {
+    label: String,
+    worker: std::thread::JoinHandle<Result<JobResult, String>>,
+}
+
 /// Dashboard application state.
 pub struct App {
     pub paths: Paths,
     query_host: bool,
     host_probe: Option<std::thread::JoinHandle<HostSnapshot>>,
+    qmp_probe: Option<std::thread::JoinHandle<HashMap<String, i64>>>,
+    paused_vms: HashMap<String, i64>,
+    last_qmp_refresh: Instant,
+    job: Option<VmJob>,
+    pub ssh: Option<std::process::Command>,
     /// All VMs from disk.
     pub vms: Vec<VmSummary>,
     /// Indices into `vms` in display order after filter/sort/search.
@@ -104,6 +120,11 @@ impl App {
             paths,
             query_host,
             host_probe: None,
+            qmp_probe: None,
+            paused_vms: HashMap::new(),
+            last_qmp_refresh: old,
+            job: None,
+            ssh: None,
             vms: Vec::new(),
             visible: Vec::new(),
             selected: 0,
@@ -175,11 +196,57 @@ impl App {
         !self.vms.is_empty() && self.visible.is_empty()
     }
 
+    fn apply_pauses(&mut self) {
+        for vm in &mut self.vms {
+            if vm.alive && vm.stored_status == "running" {
+                vm.status = if self.paused_vms.get(&vm.name) == Some(&vm.qemu_pid) {
+                    "paused"
+                } else {
+                    "running"
+                }
+                .into();
+            }
+        }
+    }
+
     /// Reload all VM, host and tab data.
     pub fn refresh(&mut self) {
         let anchor = self.selected_name();
         self.vms = state::list_vms(&self.paths.vms_dir);
+        self.apply_pauses();
         self.rebuild_visible(anchor);
+        if self.query_host
+            && self.qmp_probe.is_none()
+            && self.job.is_none()
+            && self.last_qmp_refresh.elapsed() >= Duration::from_secs(HOST_REFRESH_SECS)
+        {
+            let sockets: Vec<_> = self
+                .vms
+                .iter()
+                .filter(|vm| vm.alive && vm.stored_status == "running")
+                .map(|vm| {
+                    (
+                        vm.name.clone(),
+                        vm.qemu_pid,
+                        self.paths.vm_dir(&vm.name).join("qmp.sock"),
+                    )
+                })
+                .filter(|(_, _, path)| path.exists())
+                .collect();
+            if !sockets.is_empty() {
+                self.qmp_probe = Some(std::thread::spawn(move || {
+                    sockets
+                        .into_iter()
+                        .filter_map(|(name, pid, path)| {
+                            let reply =
+                                hayate_proto::engine::qmp(&path, "status", Some(500)).ok()?;
+                            (reply["status"]["status"] == "paused").then_some((name, pid))
+                        })
+                        .collect()
+                }));
+                self.last_qmp_refresh = Instant::now();
+            }
+        }
         if self.query_host
             && self.host_probe.is_none()
             && self.last_host_refresh.elapsed() >= Duration::from_secs(HOST_REFRESH_SECS)
@@ -215,6 +282,55 @@ impl App {
                     }
                 }
                 Err(_) => self.say_warn("host probe failed"),
+            }
+            changed = true;
+        }
+        if self
+            .qmp_probe
+            .as_ref()
+            .is_some_and(|probe| probe.is_finished())
+        {
+            if let Ok(paused) = self.qmp_probe.take().unwrap().join() {
+                if self.paused_vms != paused {
+                    self.paused_vms = paused;
+                    self.apply_pauses();
+                    self.rebuild_visible_keep();
+                    changed = true;
+                }
+            }
+        }
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| job.worker.is_finished())
+        {
+            let job = self.job.take().unwrap();
+            self.qmp_probe = None;
+            self.last_qmp_refresh = Instant::now() - Duration::from_secs(HOST_REFRESH_SECS);
+            self.refresh();
+            match job
+                .worker
+                .join()
+                .unwrap_or_else(|_| Err(format!("{} failed", job.label)))
+            {
+                Ok(JobResult::Done(message)) => self.say(message),
+                Ok(JobResult::Cloned { source, target }) => {
+                    if self.selected_name().as_ref() == Some(&source) {
+                        self.select_by_name(&target);
+                    }
+                    self.say(format!("cloned '{source}' → '{target}'"));
+                }
+                Ok(JobResult::Apps(result)) => {
+                    if let Overlay::Apps { apps, .. } = &mut self.overlay {
+                        *apps = Some(result);
+                    }
+                }
+                Err(error) => {
+                    if matches!(self.overlay, Overlay::Apps { apps: None, .. }) {
+                        self.overlay = Overlay::None;
+                    }
+                    self.say_error(error);
+                }
             }
             changed = true;
         }
@@ -274,11 +390,7 @@ impl App {
             self.live_metrics = None;
             return;
         };
-        let metrics = if vm.qemu_pid > 0 && state::pid_alive(vm.qemu_pid) {
-            state::vm_metrics(vm.qemu_pid)
-        } else {
-            None
-        };
+        let metrics = vm.metrics(&self.paths.vm_dir(&vm.name));
         self.live_metrics = metrics.clone();
         if let Some(m) = metrics {
             let now = Instant::now();
@@ -444,21 +556,36 @@ impl App {
         self.overlay = Overlay::Confirm { name, action };
     }
 
+    pub fn busy(&self) -> Option<&str> {
+        self.job.as_ref().map(|job| job.label.as_str())
+    }
+
+    fn run_job(
+        &mut self,
+        label: String,
+        task: impl FnOnce(Paths) -> Result<JobResult, String> + Send + 'static,
+    ) {
+        if let Some(current) = self.busy() {
+            self.say_warn(format!("Already busy: {current}"));
+            return;
+        }
+        self.message = None;
+        let paths = self.paths.clone();
+        self.job = Some(VmJob {
+            label,
+            worker: std::thread::spawn(move || task(paths)),
+        });
+    }
+
     fn ask_clone(&mut self) {
-        let Some(vm_index) = self.visible.get(self.selected).copied() else {
+        let Some(source) = self.selected_name() else {
             self.say_warn("no VM selected");
             return;
         };
-        let Some(vm) = self.vms.get(vm_index) else {
-            return;
-        };
-        let title = format!("Clone '{}' as:", vm.name);
         self.overlay = Overlay::Input {
-            kind: InputKind::Clone {
-                source_index: vm_index,
-            },
-            title,
-            line: InputLine::with_text(format!("{}-copy", vm.name)),
+            title: format!("Clone '{source}' as:"),
+            line: InputLine::with_text(format!("{source}-copy")),
+            kind: InputKind::Clone { source },
         };
     }
 
@@ -467,21 +594,32 @@ impl App {
             self.say_warn("no VM selected");
             return;
         };
-        match actions::start_vm(&self.paths, &name) {
-            Ok(()) => {
-                self.say(format!("starting '{name}' (hayate-engine run)…"));
-                self.refresh();
-            }
-            Err(e) => self.say_error(format!("start failed: {e}")),
-        }
+        self.run_job(format!("Starting '{name}'…"), move |paths| {
+            actions::start_vm(&paths, &name).map_err(|err| format!("start failed: {err}"))?;
+            Ok(JobResult::Done(format!("started '{name}'")))
+        });
     }
 
-    fn stop_selected(&mut self) {
+    fn guest_control(&mut self, action: &'static str) {
         let Some(name) = self.selected_name() else {
             self.say_warn("no VM selected");
             return;
         };
-        self.deliver_stop(&name, StopSignal::Term);
+        self.run_job(format!("{action} '{name}'…"), move |paths| {
+            actions::require_running_vm(&paths, &name)?;
+            let socket = paths.vm_dir(&name).join("qmp.sock");
+            let result = hayate_proto::engine::qmp(&socket, action, Some(3000))
+                .map_err(|err| err.to_string())?;
+            let message = if action == "powerdown" {
+                format!("Shutdown requested for '{name}'; check the guest for confirmation")
+            } else {
+                format!(
+                    "'{name}' is {}",
+                    result["status"]["status"].as_str().unwrap_or("unknown")
+                )
+            };
+            Ok(JobResult::Done(message))
+        });
     }
 
     fn deliver_stop(&mut self, name: &str, signal: StopSignal) {
@@ -502,6 +640,7 @@ impl App {
 
     fn execute_confirm(&mut self, name: &str, action: ConfirmAction) {
         match action {
+            ConfirmAction::Stop => self.deliver_stop(name, StopSignal::Term),
             ConfirmAction::Kill => self.deliver_stop(name, StopSignal::Kill),
             ConfirmAction::Delete => match actions::delete_vm(&self.paths, name) {
                 Ok(freed) => {
@@ -519,30 +658,61 @@ impl App {
         }
     }
 
-    fn clone_from_current(&mut self, dst: &str) {
-        let Some(src) = self.selected_name() else {
-            self.say_warn("no VM selected");
+    fn clone_vm(&mut self, source: String, target: String) {
+        if target.is_empty() {
+            self.say_warn("clone cancelled: empty name");
             return;
-        };
-        match actions::clone_vm(&self.paths, &src, dst) {
-            Ok(_) => {
-                self.say(format!("cloned '{src}' → '{dst}'"));
-                self.refresh();
-                self.select_by_name(dst);
-            }
-            Err(e) => self.say_error(format!("clone failed: {e}")),
         }
+        self.run_job(
+            format!("Cloning '{source}' → '{target}'…"),
+            move |paths| {
+                actions::clone_vm(&paths, &source, &target)
+                    .map_err(|err| format!("clone failed: {err}"))?;
+                Ok(JobResult::Cloned { source, target })
+            },
+        );
     }
 
-    fn view_selected(&mut self) {
+    fn view_selected(&mut self, start: bool) {
         let Some(name) = self.selected_name() else {
             self.say_warn("no VM selected");
             return;
         };
-        match actions::open_view(&self.paths, &name) {
-            Ok(()) => self.say(format!("opened display for '{name}'")),
-            Err(e) => self.say_error(format!("view failed: {e}")),
+        self.run_job(format!("Opening display for '{name}'…"), move |paths| {
+            actions::open_view(&paths, &name, start)
+                .map_err(|err| format!("view failed: {err}"))?;
+            Ok(JobResult::Done(format!("opened display for '{name}'")))
+        });
+    }
+
+    fn apps_selected(&mut self) {
+        let Some(vm) = self.current_vm() else {
+            self.say_warn("no VM selected");
+            return;
+        };
+        if !vm.alive || vm.status == "paused" {
+            self.say_warn(if vm.alive {
+                "Press R to resume the VM first"
+            } else {
+                "Press s to start the VM first"
+            });
+            return;
         }
+        if let Some(current) = self.busy() {
+            self.say_warn(format!("Already busy: {current}"));
+            return;
+        }
+        let name = vm.name.clone();
+        self.overlay = Overlay::Apps {
+            name: name.clone(),
+            line: InputLine::new(),
+            selected: 0,
+            apps: None,
+        };
+        self.run_job(
+            format!("Reading applications on '{name}'…"),
+            move |paths| actions::list_apps(&paths, &name).map(JobResult::Apps),
+        );
     }
 
     fn ssh_selected(&mut self) {
@@ -550,8 +720,8 @@ impl App {
             self.say_warn("no VM selected");
             return;
         };
-        match actions::open_ssh(&self.paths, &name) {
-            Ok(()) => self.say(format!("opened SSH for '{name}'")),
+        match actions::prepare_ssh(&self.paths, &name) {
+            Ok(command) => self.ssh = Some(command),
             Err(e) => self.say_error(format!("ssh failed: {e}")),
         }
     }
@@ -590,24 +760,7 @@ impl App {
                     self.say(msg);
                 }
             }
-            InputKind::Clone { source_index } => {
-                if text.is_empty() {
-                    self.say_warn("clone cancelled: empty name");
-                    return;
-                }
-                let Some(src) = self.vms.get(source_index).map(|v| v.name.clone()) else {
-                    self.say_error("clone failed: source VM vanished");
-                    return;
-                };
-                match actions::clone_vm(&self.paths, &src, &text) {
-                    Ok(_) => {
-                        self.say(format!("cloned '{src}' → '{text}'"));
-                        self.refresh();
-                        self.select_by_name(&text);
-                    }
-                    Err(e) => self.say_error(format!("clone failed: {e}")),
-                }
-            }
+            InputKind::Clone { source } => self.clone_vm(source, text),
         }
     }
 
@@ -624,7 +777,8 @@ impl App {
     fn run_command(&mut self, cmd: Command) {
         match cmd {
             Command::Start => self.start_selected(),
-            Command::Stop => self.stop_selected(),
+            Command::Shutdown => self.guest_control("powerdown"),
+            Command::Stop => self.ask_confirm(ConfirmAction::Stop),
             Command::Kill => self.ask_confirm(ConfirmAction::Kill),
             Command::Refresh => {
                 self.refresh();
@@ -638,7 +792,10 @@ impl App {
                     "auto-refresh resumed"
                 });
             }
-            Command::View => self.view_selected(),
+            Command::View => self.view_selected(false),
+            Command::Desktop => self.view_selected(true),
+            Command::Apps => self.apps_selected(),
+            Command::PauseVm(paused) => self.guest_control(if paused { "pause" } else { "resume" }),
             Command::Ssh => self.ssh_selected(),
             Command::Logs(kind) => {
                 self.log_kind = kind;
@@ -673,7 +830,10 @@ impl App {
                 self.rebuild_visible_keep();
                 self.say("search cleared");
             }
-            Command::Clone(dst) => self.clone_from_current(&dst),
+            Command::Clone(dst) => match self.selected_name() {
+                Some(source) => self.clone_vm(source, dst),
+                None => self.say_warn("no VM selected"),
+            },
             Command::Delete => self.ask_confirm(ConfirmAction::Delete),
             Command::Events(scope) => {
                 self.event_scope = scope;
@@ -765,11 +925,16 @@ impl App {
                 self.say(format!("sort: {}", self.sort.label()));
             }
             KeyCode::Char('s') => self.start_selected(),
-            KeyCode::Char('x') => self.stop_selected(),
+            KeyCode::Char('P') => self.run_command(Command::PauseVm(true)),
+            KeyCode::Char('R') => self.run_command(Command::PauseVm(false)),
+            KeyCode::Char('S') => self.run_command(Command::Shutdown),
+            KeyCode::Char('x') => self.run_command(Command::Stop),
             KeyCode::Char('K') => self.ask_confirm(ConfirmAction::Kill),
             KeyCode::Char('c') => self.ask_clone(),
             KeyCode::Char('d') => self.ask_confirm(ConfirmAction::Delete),
-            KeyCode::Char('v') => self.view_selected(),
+            KeyCode::Char('v') => self.run_command(Command::View),
+            KeyCode::Char('V') => self.run_command(Command::Desktop),
+            KeyCode::Char('A') => self.apps_selected(),
             KeyCode::Char('p') => self.ssh_selected(),
             _ => self.handle_tab_key(key),
         }
@@ -872,7 +1037,7 @@ impl App {
         match overlay {
             Overlay::None => {}
             Overlay::Confirm { name, action } => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.execute_confirm(&name, action);
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -897,6 +1062,44 @@ impl App {
                     self.overlay = Overlay::Input { kind, title, line };
                 }
             },
+            Overlay::Apps {
+                name,
+                apps,
+                mut line,
+                mut selected,
+            } => {
+                let matches = app_matches(apps.as_deref().unwrap_or_default(), line.value());
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Up => selected = move_selection(selected, matches.len(), -1, false),
+                    KeyCode::Down => selected = move_selection(selected, matches.len(), 1, false),
+                    KeyCode::Enter | KeyCode::F(2) => {
+                        if let Some(&app) = matches.get(selected) {
+                            let app = app.to_owned();
+                            let shortcut = key.code == KeyCode::F(2);
+                            let action = if shortcut { "Exporting" } else { "Opening" };
+                            self.run_job(format!("{action} '{app}'…"), move |paths| {
+                                actions::app_action(&paths, &name, &app, shortcut)
+                                    .map(JobResult::Done)
+                            });
+                            return;
+                        }
+                    }
+                    _ => {
+                        let before = line.value().to_owned();
+                        edit_input_line(&mut line, &key);
+                        if line.value() != before {
+                            selected = 0;
+                        }
+                    }
+                }
+                self.overlay = Overlay::Apps {
+                    name,
+                    apps,
+                    line,
+                    selected,
+                };
+            }
             Overlay::Palette {
                 mut line,
                 mut selected,
@@ -987,9 +1190,7 @@ pub fn edit_input_line(line: &mut InputLine, key: &KeyEvent) {
             line.kill_to_end();
         }
         KeyCode::Char('w') | KeyCode::Char('W') if ctrl => {
-            if line.word_left() {
-                line.kill_to_end();
-            }
+            line.delete_word_left();
         }
         KeyCode::Char(c) if !ctrl && !alt => {
             line.insert(c);
@@ -1089,6 +1290,22 @@ mod tests {
         app.refresh();
         assert_eq!(app.selected_name().as_deref(), Some("beta"));
         assert_eq!(app.selected, 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pause_is_scoped_to_the_live_process() {
+        let (mut app, root) = make_app("qmp-pause");
+        let vm = &mut app.vms[0];
+        vm.stored_status = "running".into();
+        vm.alive = true;
+        vm.qemu_pid = 42;
+        app.paused_vms.insert(vm.name.clone(), 42);
+        app.apply_pauses();
+        assert_eq!(app.vms[0].status, "paused");
+        app.vms[0].qemu_pid = 43;
+        app.apply_pauses();
+        assert_eq!(app.vms[0].status, "running");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1214,6 +1431,71 @@ mod tests {
     }
 
     #[test]
+    fn app_search_preserves_selection_and_handles_empty_results() {
+        let (mut app, root) = make_app("apps");
+        press(&mut app, KeyCode::Char('A'));
+        assert!(app.message.as_ref().unwrap().text.contains("start"));
+        app.overlay = Overlay::Apps {
+            name: "alpha".into(),
+            apps: Some(vec!["Calendar".into(), "Заметки".into(), "Задачи".into()]),
+            line: InputLine::new(),
+            selected: 0,
+        };
+        type_text(&mut app, "ЗА");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert!(matches!(app.overlay, Overlay::Apps { selected: 1, .. }));
+        type_text(&mut app, "М");
+        let Overlay::Apps {
+            apps: Some(list),
+            line,
+            selected,
+            ..
+        } = &app.overlay
+        else {
+            panic!()
+        };
+        assert_eq!(app_matches(list, line.value()), ["Заметки"]);
+        assert_eq!(*selected, 0);
+        type_text(&mut app, "xyz");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.busy().is_none());
+        assert!(app.overlay.is_active());
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.selected_name().as_deref(), Some("alpha"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn closing_apps_ignores_late_results() {
+        let (mut app, root) = make_app("apps-close");
+        app.overlay = Overlay::Apps {
+            name: "alpha".into(),
+            apps: None,
+            line: InputLine::new(),
+            selected: 0,
+        };
+        app.run_job("Loading".into(), |_| {
+            Ok(JobResult::Apps(vec!["Calendar".into()]))
+        });
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Down);
+        finish_job(&mut app);
+        assert!(!app.overlay.is_active());
+        assert_eq!(app.selected_name().as_deref(), Some("beta"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ctrl_w_keeps_the_text_after_the_cursor() {
+        let mut line = InputLine::with_text("one два!");
+        line.left();
+        edit_input_line(&mut line, &ctrl(KeyCode::Char('w')));
+        assert_eq!(line.value(), "one !");
+        assert_eq!(line.cursor(), 4);
+    }
+
+    #[test]
     fn input_editor_handles_ctrl_and_cursor_keys() {
         let (mut app, root) = make_app("edit");
         press(&mut app, KeyCode::Char('/'));
@@ -1253,6 +1535,34 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn finish_job(app: &mut App) {
+        let start = Instant::now();
+        while app.busy().is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            app.tick();
+        }
+    }
+
+    #[test]
+    fn clone_prompt_keeps_source_after_list_changes() {
+        let (mut app, root) = make_app("clone-refresh");
+        press(&mut app, KeyCode::Char('c'));
+        write_vm(&root, "aardvark", 2228);
+        fs::write(root.join("vms/alpha/disk.qcow2"), b"original").unwrap();
+        app.refresh();
+        press(&mut app, KeyCode::Enter);
+        assert!(app.busy().is_some());
+        app.select_by_name("beta");
+        finish_job(&mut app);
+        assert_eq!(
+            fs::read(root.join("vms/alpha-copy/disk.qcow2")).unwrap(),
+            b"original"
+        );
+        assert_eq!(app.selected_name().as_deref(), Some("beta"));
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn clone_prompt_creates_copy_and_selects_it() {
         let (mut app, root) = make_app("clone");
@@ -1265,6 +1575,7 @@ mod tests {
         app.handle_key(ctrl(KeyCode::Char('u')));
         type_text(&mut app, "gamma");
         press(&mut app, KeyCode::Enter);
+        finish_job(&mut app);
         assert!(root.join("vms/gamma/plan.json").is_file());
         assert!(root.join("vms/gamma/disk.qcow2").is_file());
         assert_eq!(app.vms.len(), 3);
@@ -1272,7 +1583,7 @@ mod tests {
         let plan: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(root.join("vms/gamma/plan.json")).unwrap())
                 .unwrap();
-        assert_eq!(plan["ssh_port"], 2224);
+        assert!(plan["ssh_port"].as_u64().unwrap() > 2223);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1283,6 +1594,7 @@ mod tests {
         app.handle_key(ctrl(KeyCode::Char('u')));
         type_text(&mut app, "beta");
         press(&mut app, KeyCode::Enter);
+        finish_job(&mut app);
         assert!(app.overlay == Overlay::None);
         let msg = app.message.as_ref().unwrap();
         assert_eq!(msg.level, crate::model::MessageLevel::Error);

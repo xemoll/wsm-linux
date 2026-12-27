@@ -6,12 +6,14 @@
 //! Every entry managed by Hayate carries `X-Hayate-VM=<name>` so `clean` never
 //! touches non-Hayate `.desktop` files.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use hayate_proto::config::Config;
 use hayate_proto::paths;
 use hayate_proto::validate_vm_name;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::{sshcmd, util, Ctx, DesktopCmd};
@@ -31,9 +33,11 @@ pub fn slugify(s: &str) -> String {
     let base = s.strip_suffix(".app").unwrap_or(s);
     let mut out = String::with_capacity(base.len());
     let mut last_dash = false;
-    for ch in base.chars() {
-        let c = ch.to_ascii_lowercase();
-        if c.is_ascii_alphanumeric() {
+    for c in base.chars().flat_map(char::to_lowercase) {
+        if out.len() >= 128 {
+            break;
+        }
+        if c.is_alphanumeric() {
             out.push(c);
             last_dash = false;
         } else if !last_dash && !out.is_empty() {
@@ -65,22 +69,39 @@ pub fn desktop_escape(s: &str) -> String {
             c => out.push(c),
         }
     }
-    out
+    out.replace('\\', "\\\\")
 }
 
-pub fn render_desktop_entry(vm_name: &str, app_name: &str, hayate_bin: &str) -> String {
-    let display = app_name.strip_suffix(".app").unwrap_or(app_name);
-    let esc_bin = desktop_escape(hayate_bin);
-    let esc_vm = desktop_escape(vm_name);
-    let esc_app = desktop_escape(display);
+fn launcher_command(bin: &str) -> Result<String> {
+    if bin.chars().any(char::is_control) || bin.contains('=') {
+        bail!("unsupported path for a desktop launcher");
+    }
+    let mut exec = format!("\"{}\"", desktop_escape(bin));
+    let config = paths::config_path();
+    for (flag, path) in [("--data-dir", paths::data_dir()), ("--config", config)] {
+        if flag == "--config" && !path.is_file() {
+            continue;
+        }
+        let value = path.to_str().context("launcher paths must be UTF-8")?;
+        if value.chars().any(char::is_control) {
+            bail!("invalid launcher path");
+        }
+        exec.push_str(&format!(" {flag} \"{}\"", desktop_escape(value)));
+    }
+    Ok(exec)
+}
+
+fn render_desktop_entry(vm_name: &str, app: &str, command: &str) -> String {
+    let display = app.replace('\\', "\\\\");
+    let esc_app = desktop_escape(app);
     format!(
         "[Desktop Entry]\n\
 Type=Application\n\
 Version=1.0\n\
 Name={display} (macOS)\n\
 GenericName=macOS Application ({vm_name})\n\
-Comment=Launch {display} inside Hayate VM '{vm_name}'\n\
-Exec=\"{esc_bin}\" open \"{esc_vm}\" \"{esc_app}\"\n\
+Comment=Launch {display} inside wsm-linux VM '{vm_name}'\n\
+Exec={command} open --start --view {vm_name} -- \"{esc_app}\"\n\
 Icon=computer\n\
 Terminal=false\n\
 Categories=System;Emulator;\n\
@@ -96,21 +117,75 @@ pub fn export_apps_to_dir(
     apps: &[String],
     hayate_bin: &str,
 ) -> Result<Vec<PathBuf>> {
-    validate_vm_name(vm_name).map_err(|e| anyhow!(e))?;
-    fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let mut written = Vec::new();
+    validate_vm_name(vm_name).map_err(anyhow::Error::msg)?;
+    let command = launcher_command(hayate_bin)?;
+    let mut names = HashSet::new();
+    let mut selected = Vec::new();
     for app in apps {
         let trimmed = app.trim();
-        if trimmed.is_empty() {
-            continue;
+        let display = trimmed.strip_suffix(".app").unwrap_or(trimmed).trim();
+        if display.is_empty() || app.chars().any(char::is_control) || display.contains('/') {
+            bail!("invalid desktop application name");
         }
-        let filename = format!("hayate-{}-{}.desktop", vm_name, slugify(trimmed));
-        let path = dir.join(filename);
-        let content = render_desktop_entry(vm_name, trimmed, hayate_bin);
-        fs::write(&path, content).with_context(|| format!("cannot write {}", path.display()))?;
+        if names.insert(display) {
+            selected.push(display);
+        }
+    }
+    fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let lock = fs::File::open(dir)?;
+    lock.lock()?;
+    let mut existing = HashMap::new();
+    for entry in list_entries_in_dir(dir)? {
+        if entry["vm"] == vm_name {
+            existing.insert(
+                entry["app"].as_str().unwrap_or_default().to_owned(),
+                PathBuf::from(entry["path"].as_str().context("invalid launcher path")?),
+            );
+        }
+    }
+    let mut written = Vec::new();
+    for app in selected {
+        let content = render_desktop_entry(vm_name, app, &command);
+        let (path, replace) = if let Some(path) = existing.remove(app) {
+            (path, true)
+        } else {
+            let base = format!("hayate-{vm_name}-{}", slugify(app));
+            let mut path = dir.join(format!("{base}.desktop"));
+            let mut number = 1;
+            loop {
+                match path.symlink_metadata() {
+                    Ok(_) => {
+                        number += 1;
+                        path = dir.join(format!("{base}-{number}.desktop"));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            (path, false)
+        };
+        if !replace || read_entry(&path).as_ref() != Some(&content) {
+            util::publish_file(&path, replace, |tmp| Ok(fs::write(tmp, &content)?))?;
+        }
         written.push(path);
     }
     Ok(written)
+}
+
+fn read_entry(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 65536 {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(65537).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 pub fn list_entries_in_dir(dir: &Path) -> Result<Vec<Value>> {
@@ -121,39 +196,49 @@ pub fn list_entries_in_dir(dir: &Path) -> Result<Vec<Value>> {
     for entry in fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("desktop") {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Some(file) = path.file_name().and_then(|part| part.to_str()) else {
             continue;
         };
-        let mut vm = None;
-        let mut app = None;
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("X-Hayate-VM=") {
-                vm = Some(v.trim().to_string());
-            } else if let Some(a) = line.strip_prefix("X-Hayate-App=") {
-                app = Some(a.trim().to_string());
-            }
+        if !file.starts_with("hayate-")
+            || !file.ends_with(".desktop")
+            || !entry.file_type()?.is_file()
+        {
+            continue;
         }
-        if let Some(vm_name) = vm {
-            out.push(json!({
-                "vm": vm_name,
-                "app": app.unwrap_or_default(),
-                "path": path,
-            }));
+        let Some(text) = read_entry(&path) else {
+            continue;
+        };
+        let field = |key: &str| text.lines().find_map(|line| line.strip_prefix(key));
+        let (Some(vm), Some(app)) = (field("X-Hayate-VM="), field("X-Hayate-App=")) else {
+            continue;
+        };
+        if validate_vm_name(vm).is_err()
+            || !file.starts_with(&format!("hayate-{vm}-"))
+            || app.is_empty()
+            || !text.starts_with("[Desktop Entry]\nType=Application\n")
+            || field("Name=") != Some(format!("{app} (macOS)").as_str())
+            || field("GenericName=") != Some(format!("macOS Application ({vm})").as_str())
+            || !field("Exec=").is_some_and(|exec| exec.contains(" open "))
+        {
+            continue;
         }
+        out.push(json!({"vm": vm, "app": app.replace("\\\\", "\\"), "path": path}));
     }
-    out.sort_by(|a, b| {
-        a["vm"]
+    out.sort_by(|left, right| {
+        left["vm"]
             .as_str()
-            .cmp(&b["vm"].as_str())
-            .then_with(|| a["app"].as_str().cmp(&b["app"].as_str()))
+            .cmp(&right["vm"].as_str())
+            .then_with(|| left["app"].as_str().cmp(&right["app"].as_str()))
     });
     Ok(out)
 }
 
 pub fn clean_entries_in_dir(dir: &Path, vm_filter: Option<&str>) -> Result<Vec<PathBuf>> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let lock = fs::File::open(dir)?;
+    lock.lock()?;
     let entries = list_entries_in_dir(dir)?;
     let mut removed = Vec::new();
     for e in entries {
@@ -165,7 +250,7 @@ pub fn clean_entries_in_dir(dir: &Path, vm_filter: Option<&str>) -> Result<Vec<P
         }
         if let Some(p) = e["path"].as_str() {
             let path = PathBuf::from(p);
-            if path.is_file() {
+            if path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
                 fs::remove_file(&path)
                     .with_context(|| format!("cannot remove {}", path.display()))?;
                 removed.push(path);
@@ -189,11 +274,11 @@ pub fn run(ctx: &Ctx, cfg: &Config, cmd: &DesktopCmd) -> Result<i32> {
             let bin = std::env::current_exe()
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "hayate".into());
+                .unwrap_or_else(|| "wsm-linux".into());
             let apps = if !app.is_empty() {
                 app.clone()
             } else {
-                sshcmd::list_guest_apps(cfg, name)?
+                sshcmd::list_guest_apps(cfg, name, false)?
             };
             let written = export_apps_to_dir(&dir, name, &apps, &bin)?;
             refresh_desktop_database(&dir);
@@ -233,7 +318,6 @@ pub fn run(ctx: &Ctx, cfg: &Config, cmd: &DesktopCmd) -> Result<i32> {
                     );
                 }
             }
-            let _ = paths::config_path();
             Ok(0)
         }
         DesktopCmd::Clean { vm } => {
@@ -279,7 +363,45 @@ mod tests {
         assert_eq!(slugify("Safari.app"), "safari");
         assert_eq!(slugify("Visual Studio Code.app"), "visual-studio-code");
         assert_eq!(slugify("  !!!  "), "app");
-        assert_eq!(desktop_escape("A \"B\" $C 100%"), "A \\\"B\\\" \\$C 100%%");
+        assert_eq!(desktop_escape("A \"B\" $C 100%"), r#"A \\"B\\" \\$C 100%%"#);
+        assert_eq!(slugify("Заметки.app"), "заметки");
+    }
+
+    #[test]
+    fn unicode_collisions_foreign_files_and_repeated_export() {
+        let dir = temp_dir("names");
+        let foreign = dir.join("hayate-demo-карты.desktop");
+        fs::write(&foreign, "X-Hayate-VM=demo\nX-Hayate-App=Карты\n").unwrap();
+        let linked = dir.join("hayate-demo-заметки.desktop");
+        std::os::unix::fs::symlink(&foreign, &linked).unwrap();
+        let names = [
+            "Карты",
+            "Заметки",
+            "Карты.app",
+            "Test X",
+            "Test_X",
+            "A \\ $B 100%",
+            "🧩",
+        ]
+        .map(String::from);
+        let files = export_apps_to_dir(&dir, "demo", &names, "/usr/bin/wsm-linux").unwrap();
+        assert_eq!(files.len(), 6);
+        assert_eq!(list_entries_in_dir(&dir).unwrap().len(), files.len());
+        assert_eq!(
+            files,
+            export_apps_to_dir(&dir, "demo", &names, "/usr/bin/wsm-linux").unwrap()
+        );
+        assert!(fs::read_to_string(&files[0])
+            .unwrap()
+            .contains("open --start --view demo -- \"Карты\""));
+        assert!(export_apps_to_dir(&dir, "demo", &["Bad\nExec=no".into()], "bin").is_err());
+        assert_eq!(clean_entries_in_dir(&dir, None).unwrap().len(), 6);
+        assert!(linked.is_symlink());
+        assert_eq!(
+            fs::read_to_string(&foreign).unwrap(),
+            "X-Hayate-VM=demo\nX-Hayate-App=Карты\n"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -1,7 +1,38 @@
 //! Small output helpers shared by the CLI commands.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::Value;
+use std::fs::{self, File};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+pub fn publish_file<T>(
+    path: &Path,
+    replace: bool,
+    write: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    let tmp = path.with_added_extension(format!("{}.tmp", std::process::id()));
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("cannot create {}", tmp.display()))?;
+    let result: Result<T> = (|| {
+        let value = write(&tmp)?;
+        file.sync_all()?;
+        if replace {
+            fs::rename(&tmp, path)?;
+        } else {
+            fs::hard_link(&tmp, path)?;
+        }
+        Ok(value)
+    })();
+    if !replace || result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result.with_context(|| format!("cannot publish {}", path.display()))
+}
 
 pub fn print_json(v: &Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(v)?);

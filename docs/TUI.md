@@ -72,17 +72,20 @@ These work on every tab unless a text input or modal dialog is open.
 | `/` | open search |
 | `f` | cycle filter: all → running → stopped → problems |
 | `o` | cycle sort: name → status → memory |
-| `Space` | pause / resume auto-refresh |
+| `Space` | pause / resume UI auto-refresh only |
+| `P` / `R` | pause / resume the selected guest via QMP |
+| `A` | search guest applications and create Linux launchers |
 | `r` | refresh now and show a status message |
 | `e` | jump to Events |
 | `m` | jump to Monitor |
 | `l` | jump to Logs tab, serial log of selected VM |
 | `s` | start selected VM |
-| `x` | stop selected VM (SIGTERM) |
+| `S` | ask the guest OS to shut down via ACPI |
+| `x` | terminate QEMU (SIGTERM, confirmation) |
 | `K` | kill selected VM (SIGKILL, confirmation) |
 | `c` | clone selected VM (name prompt) |
 | `d` | delete selected VM (confirmation) |
-| `v` | open VNC viewer |
+| `v` / `V` | open VNC viewer / start or resume and open the desktop |
 | `p` | open SSH session |
 | `q` / `Ctrl-C` | quit |
 | `Esc` | close overlay, clear search, or leave Help |
@@ -121,38 +124,30 @@ with `wsm-linux up <vm>` to create the plan.
 
 ### Starting and stopping
 
-Starting validates the VM name and requires an existing `plan.json`. If an
-engine or QEMU process from the state file is still alive, the TUI refuses
-with `already running`. Otherwise it spawns:
+`s` starts the saved `plan.json` directly, without requiring a daemon. The
+engine runs in its own session and appends output to `runner.log`. The TUI
+checks that the expected engine and QEMU processes are running. This does
+not mean that macOS has finished booting. To change the plan use `wsm-linux up`.
 
-```
-hayate-engine run --plan <vm-dir>/plan.json \
-                  --state <vm-dir>/vm-state.json \
-                  --events <vm-dir>/events.jsonl
-```
-
-with stdout/stderr appended to `<vm-dir>/runner.log`, in a new session
-(`setsid`) so closing the TUI does not deliver SIGHUP to the VM.
-
-`x` sends SIGTERM to the engine and QEMU PIDs from the state file; `K` asks
-for confirmation and sends SIGKILL. A missing state file is reported as
-`no state for <vm>` rather than an error.
+`P` and `R` pause and resume the guest via QMP. Pausing preserves RAM and
+keeps the disk in use. `Space` only changes dashboard refresh. Use the guest's
+Shut Down menu or `S` (`:shutdown`) to request shutdown via ACPI. The guest
+may ask for confirmation or ignore the request. It is never forced to exit.
+`x` (`:stop`) sends SIGTERM and `K` sends SIGKILL to the verified VM processes
+after confirmation. Both can lose unsaved work.
 
 ### Cloning
 
-`c` opens an input dialog prefilled with `<name>-copy`. On submit wsm-linux:
+Press `c` and edit the suggested `<name>-copy`. The source must be stopped.
+While holding the VM lock, the TUI copies local `.qcow2`, `.img`, `.raw`,
+`.iso` and firmware `.fd` files to a private staging directory. It uses GNU
+`cp --reflink=auto --sparse=always`. Linked images and unsupported writable
+external drives are refused rather than shared with the original.
 
-1. Validates source and destination names.
-2. Refuses if the destination exists or the source is running.
-3. Picks a free SSH port as `max(existing ssh_port) + 1`, wrapping to 2222.
-4. Rewrites `plan.json`: VM name, QMP socket, VNC port (reset to
-   `127.0.0.1:0`), hostfwd port, and absolute paths pointing at the new VM
-   directory.
-5. Copies disk images (`*.qcow2`, `*.img`, `*.raw`, `*.iso`) using
-   `cp --reflink=auto --sparse=always` when available, falling back to a
-   regular copy. Other files are ignored; if no disk was copied it errors.
-
-The new VM is selected automatically.
+The clone gets its own paths, SSH port, VNC display (if enabled) and network
+MAC for standard plans. Only the completed directory is published. An
+existing destination is never replaced. The selection follows the clone
+unless you moved to another VM while the copy was running.
 
 ### Deleting
 
@@ -161,10 +156,21 @@ directory recursively, and reports how many bytes were freed.
 
 ### Viewing and SSH
 
-`v` runs `wsm-linux view <vm>` (which discovers a VNC viewer),
-`p` runs `wsm-linux ssh <vm>`. The configured `HAYATE_BIN` overrides the
-`hayate` binary path; otherwise a sibling of the TUI executable or `hayate`
-on `PATH` is used. Spawned processes are detached from the TUI session.
+`v` opens `wsm-linux view <vm>` without changing the VM state. `V` (`:desktop`)
+adds `--start` to start a saved plan or resume a paused VM before connecting.
+`p` hands the terminal to an interactive
+`wsm-linux ssh <vm>` session. Exit SSH to return to the dashboard. Set
+`HAYATE_BIN` to override the CLI; otherwise the TUI looks for `wsm-linux`
+next to its own executable and then on `PATH`.
+
+### Applications
+
+Enable Remote Login and authorize the SSH key in the guest first. Press
+`A` or type `:apps` on a running VM. Type a name to filter installed apps
+and system utilities. Use the arrow keys, `Enter` to open the selected app
+or `F2` to export a Linux desktop shortcut. `Esc` closes the picker. A late
+SSH response will not reopen it. VNC shows the guest desktop, not a
+separate native window for each app.
 
 ## 5. Monitor tab
 
@@ -291,7 +297,7 @@ typing.
 
 ## 12. Command palette
 
-Press `:` to open the palette. Type to filter 19 built-in commands, use
+Press `:` to open the palette. Type to filter built-in commands, use
 `Up`/`Down` to choose, `Tab` to complete the selected suggestion, and `Enter`
 to execute:
 
@@ -300,16 +306,17 @@ start      stop       kill       refresh    pause
 resume     view       ssh        logs       events
 monitor    share      help       vms        filter
 sort       search     clone      delete     quit
+vm-pause   vm-resume  apps       desktop    shutdown
 ```
 
-`quit` sets the quit flag; `pause`/`resume` toggle auto-refresh; `clone` and
+`vm-pause`/`vm-resume` control QEMU; `pause`/`resume` toggle UI refresh. `clone` and
 `delete` ask for the selected VM. Unknown commands produce a red error
 message in the footer instead of crashing or closing the palette silently.
 
 ## 13. Confirmations
 
-Destructive actions (`K` SIGKILL, `d` delete) open a centered confirmation
-dialog naming the VM and action. `y`/`Y`/`Enter` confirms; `n`/`N`/`Esc`
+Destructive actions (`x` SIGTERM, `K` SIGKILL, `d` delete) open a confirmation
+dialog naming the VM and action. Only `y`/`Y` confirms; `n`/`N`/`Esc`
 cancels and reports `cancelled`. Any other key leaves the dialog open so a
 stray keystroke cannot accidentally kill a guest.
 
@@ -323,6 +330,8 @@ stray keystroke cannot accidentally kill a guest.
 - Host-level probes (latency, memopt, transfer folder count) run every five
   seconds (`HOST_REFRESH_SECS`) in the background, one batch at a time.
   The first frame and keyboard input do not wait for the engine.
+- Launch, clone, application requests, VNC and QMP controls run outside the
+  input loop. The busy indicator identifies the current background action.
 - Manual `r` refreshes VM and tab data immediately; host probes remain rate-limited.
 - `Space` pauses auto-refresh without closing the UI; the header shows a
   `paused` badge.
@@ -352,20 +361,5 @@ crates/hayate-tui/src/
     overlays.rs confirm, input, palette dialogs
 ```
 
-Every module carries unit tests. Run them with `cargo test -p hayate-tui`
-(105 unit tests, 5 render tests and 3 binary process tests at the time of
-writing). No test spawns a real VM or requires a controlling terminal.
-
-## 16. Design notes
-
-- Reducers are separated from rendering: `handle_key` mutates plain state
-  and returns nothing, which makes keyboard behaviour straightforward to
-  test by constructing `App::without_host_probes`.
-- Overlays form a stack-free state machine (`Overlay::None`, `Confirm`,
-  `Input`, `Palette`); each consumes keys exclusively until closed.
-- Selection is tracked by VM name, never by index alone, because the VM list
-  can shrink during background refreshes.
-- All file reads for logs and events are bounded so a runaway 10 GiB log
-  cannot freeze the terminal.
-- The UI never panics on missing files, invalid JSON or disappeared VMs; it
-  surfaces a short message in the footer.
+Run `cargo test -p hayate-tui` for the unit, rendering and process tests.
+The test suite does not need a macOS VM or an interactive terminal.

@@ -261,11 +261,17 @@ pub fn save_image(
     std::fs::create_dir_all(directory)
         .with_context(|| format!("cannot create {}", directory.display()))?;
     let dest = directory.join(name);
-    download_asset(http, url, asset_session, &dest)?;
+    download_asset(http, url, asset_session, &dest, None)?;
     Ok(dest)
 }
 
-fn download_asset(http: &dyn Http, url: &str, asset_session: &str, dest: &Path) -> Result<()> {
+fn download_asset(
+    http: &dyn Http,
+    url: &str,
+    asset_session: &str,
+    dest: &Path,
+    expected: Option<u64>,
+) -> Result<()> {
     let cookie = format!("AssetToken={asset_session}");
     let headers = [
         ("Host", host_of(url)),
@@ -273,9 +279,11 @@ fn download_asset(http: &dyn Http, url: &str, asset_session: &str, dest: &Path) 
         ("User-Agent", USER_AGENT),
         ("Cookie", cookie.as_str()),
     ];
-    let size = http
-        .download(url, &headers, dest)
-        .with_context(|| format!("failed to download recovery asset from {}", host_of(url)))?;
+    let size = match expected {
+        Some(bytes) => http.download_image(url, &headers, dest, bytes),
+        None => http.download(url, &headers, dest),
+    }
+    .with_context(|| format!("failed to download recovery asset from {}", host_of(url)))?;
     if size == 0 {
         let _ = std::fs::remove_file(dest);
         bail!("recovery asset from {} was empty", host_of(url));
@@ -493,6 +501,40 @@ pub fn verify_image(
     Ok(total)
 }
 
+fn prepare_partial(path: &Path, chunks: &ChunkList) -> Result<(File, u64)> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+        bail!(
+            "expected a private, regular partial download: {}",
+            path.display()
+        );
+    }
+    file.try_lock()
+        .context("another recovery download is already using the partial image")?;
+    let mut verified = 0;
+    if meta.len() > 0 {
+        let result = verify_image(path, chunks, &mut |done, _| {
+            verified += u64::from(chunks.chunks[done - 1].size);
+        });
+        if let Err(error) = result {
+            if error.is::<std::io::Error>() {
+                return Err(error);
+            }
+            file.set_len(verified)?;
+        }
+    }
+    Ok((file, verified))
+}
+
 #[derive(Debug, Clone)]
 pub struct RecoveryDownload {
     pub product: String,
@@ -543,23 +585,41 @@ pub fn download_recovery(
         bail!("expected a .dmg URL");
     }
     let manifest = PendingFile::new(&chunklist_path)?;
-    download_asset(http, &info.sign_link, &info.sign_session, &manifest.0)?;
-    let cl = verify_chunklist_bytes(&std::fs::read(&manifest.0)?)?;
+    download_asset(http, &info.sign_link, &info.sign_session, &manifest.0, None)?;
+    let signed_manifest = std::fs::read(&manifest.0)?;
+    let cl = verify_chunklist_bytes(&signed_manifest)?;
     let expected: u64 = cl.chunks.iter().map(|chunk| u64::from(chunk.size)).sum();
     progress(&format!(
         "Downloading recovery image for {} ({expected} bytes)...",
         info.product
     ));
-    let image = PendingFile::new(&dmg_path)?;
-    download_asset(http, &info.image_link, &info.image_session, &image.0)?;
+    let image = dest_dir.join(format!(
+        ".wsm-recovery-{:x}.part",
+        Sha256::digest(&signed_manifest)
+    ));
+    let (file, offset) = prepare_partial(&image, &cl)?;
+    if offset > 0 {
+        progress(&format!("Reusing {offset} verified bytes of {expected}..."));
+    }
+    if offset < expected {
+        download_asset(
+            http,
+            &info.image_link,
+            &info.image_session,
+            &image,
+            Some(expected),
+        )
+        .context("download interrupted; rerun setup recovery to resume from verified chunks")?;
+    }
     let mut last_reported = 0usize;
-    let bytes = verify_image(&image.0, &cl, &mut |done, total| {
+    let bytes = verify_image(&image, &cl, &mut |done, total| {
         if done == total || done - last_reported >= total.div_ceil(20).max(1) {
             last_reported = done;
             progress(&format!("Verifying image chunk {done}/{total}..."));
         }
     })?;
-    std::fs::rename(&image.0, &dmg_path)?;
+    file.sync_all()?;
+    std::fs::rename(&image, &dmg_path)?;
     std::fs::rename(&manifest.0, &chunklist_path)?;
     Ok(RecoveryDownload {
         product: info.product,
@@ -836,6 +896,37 @@ mod tests {
         assert_eq!(cl.signature_method, 2);
         let err = verify_signature(&cl).unwrap_err().to_string();
         assert!(err.contains("not digitally signed"), "{err}");
+    }
+
+    #[test]
+    fn resume_uses_only_verified_chunks_and_refuses_aliases() {
+        let dir = tmp("partial");
+        let path = dir.join("recovery.part");
+        let chunks = [
+            (4, Sha256::digest(b"good").into()),
+            (4, Sha256::digest(b"data").into()),
+        ];
+        let list = parse_chunklist(&make_chunklist(&chunks, 1)).unwrap();
+        let (file, bytes) = prepare_partial(&path, &list).unwrap();
+        assert_eq!(bytes, 0);
+        assert!(prepare_partial(&path, &list).is_err());
+        drop(file);
+        for (partial, valid) in [
+            ("goodda", "good"),
+            ("goodFAIL", "good"),
+            ("FAILdata", ""),
+            ("gooddata", "gooddata"),
+        ] {
+            std::fs::write(&path, partial).unwrap();
+            assert_eq!(prepare_partial(&path, &list).unwrap().1, valid.len() as u64);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), valid);
+        }
+        let link = dir.join("alias");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(prepare_partial(&link, &list).is_err());
+        std::fs::hard_link(&path, dir.join("another")).unwrap();
+        assert!(prepare_partial(&path, &list).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

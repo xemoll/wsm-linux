@@ -3,7 +3,6 @@
 use crate::app::App;
 use crate::charts::{bar, cpu_percent, human_duration, series, sparkline};
 use crate::theme::{self, status_style};
-use hayate_proto::state;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -149,7 +148,7 @@ pub fn detail_lines(app: &App) -> Vec<Line<'static>> {
             ));
         }
     }
-    if v.qemu_pid > 0 && state::pid_alive(v.qemu_pid) {
+    if v.alive {
         if let Some(m) = &app.live_metrics {
             lines.push(Line::from(""));
             lines.push(kv("rss", format!("{} MiB", m.rss_kib / 1024)));
@@ -190,7 +189,7 @@ pub fn detail_lines(app: &App) -> Vec<Line<'static>> {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Enter/s start · x stop · K kill · v VNC · p ssh · c clone · d delete",
+        "A apps · v VNC · p ssh · c clone · d delete · K kill",
         theme::dim(),
     )));
     lines

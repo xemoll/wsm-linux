@@ -10,13 +10,15 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
-use super::{util, ClipboardAction, Ctx};
+use super::{memcmd, util, vm, ClipboardAction, Ctx};
 
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
 struct Target {
     name: String,
+    qemu_pid: i64,
     ssh: PathBuf,
     port: u16,
     user: String,
@@ -25,13 +27,16 @@ struct Target {
     connect_timeout: u64,
 }
 
+fn ssh_client(cfg: &Config) -> Result<PathBuf> {
+    if !cfg.ssh.identity.is_empty() && !Path::new(&cfg.ssh.identity).is_file() {
+        bail!("SSH identity not found: {}", cfg.ssh.identity);
+    }
+    hayate_setup::find_tool("ssh").context("ssh not found — install OpenSSH to control guest apps")
+}
+
 fn ensure_identity(cfg: &Config, assets: &Path) -> Result<PathBuf> {
     if !cfg.ssh.identity.is_empty() {
-        let p = PathBuf::from(&cfg.ssh.identity);
-        if !p.is_file() {
-            bail!("SSH identity not found: {}", p.display());
-        }
-        return Ok(p);
+        return Ok(PathBuf::from(&cfg.ssh.identity));
     }
     let dir = assets.join("ssh");
     fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
@@ -44,6 +49,7 @@ fn ensure_identity(cfg: &Config, assets: &Path) -> Result<PathBuf> {
         anyhow!("ssh-keygen not found — install openssh, or set ssh.identity in config.toml")
     })?;
     let out = Command::new(&keygen)
+        .env_remove("WSM_OSK")
         .arg("-q")
         .arg("-t")
         .arg("ed25519")
@@ -74,11 +80,9 @@ fn resolve_target(cfg: &Config, name: &str) -> Result<Target> {
     let dir = paths::vm_dir(name);
     let st = state::read_state(&dir).map_err(|e| anyhow!(e))?;
     let Some(st) = st else {
-        bail!("VM '{name}' has no state yet — start it with `wsm-linux up {name}` (or `wsm-linux start {name}` with hayated)");
+        bail!("VM '{name}' has no state yet — start it with `wsm-linux up {name}` (or `wsm-linux start {name}` with a saved plan)");
     };
-    let alive = (st.engine_pid > 0 && state::pid_alive(st.engine_pid))
-        || (st.qemu_pid > 0 && state::pid_alive(st.qemu_pid));
-    if !alive {
+    if !st.qemu_alive(&dir) {
         bail!(
             "VM '{name}' is not running (stored status: {}) — start it with `wsm-linux up {name}` or `wsm-linux start {name}`",
             st.status
@@ -89,13 +93,13 @@ fn resolve_target(cfg: &Config, name: &str) -> Result<Target> {
     } else {
         cfg.ssh_port
     };
-    let assets = paths::assets_dir();
-    let identity = ensure_identity(cfg, &assets)?;
+    let ssh = ssh_client(cfg)?;
+    let identity = ensure_identity(cfg, &paths::assets_dir())?;
     fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let known_hosts = dir.join("known_hosts");
-    let ssh = hayate_setup::find_tool("ssh").unwrap_or_else(|| PathBuf::from("ssh"));
     Ok(Target {
         name: name.to_string(),
+        qemu_pid: st.qemu_pid,
         ssh,
         port,
         user: cfg.ssh.user.clone(),
@@ -108,14 +112,21 @@ fn resolve_target(cfg: &Config, name: &str) -> Result<Target> {
 impl Target {
     fn command(&self, remote: Option<&str>, batch: bool) -> Command {
         let mut c = Command::new(&self.ssh);
-        c.arg("-i")
+        let hosts = self
+            .known_hosts
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%");
+        c.env_remove("WSM_OSK")
+            .arg("-i")
             .arg(&self.identity)
             .arg("-o")
             .arg("IdentitiesOnly=yes")
             .arg("-o")
             .arg("StrictHostKeyChecking=accept-new")
             .arg("-o")
-            .arg(format!("UserKnownHostsFile={}", self.known_hosts.display()))
+            .arg(format!("UserKnownHostsFile=\"{hosts}\""))
             .arg("-o")
             .arg(format!("ConnectTimeout={}", self.connect_timeout))
             .arg("-o")
@@ -125,11 +136,13 @@ impl Target {
             .arg("-o")
             .arg("ServerAliveCountMax=3");
         if batch {
-            c.arg("-o").arg("BatchMode=yes");
+            c.arg("-T").arg("-o").arg("BatchMode=yes");
         }
         c.arg("-p")
             .arg(self.port.to_string())
-            .arg(format!("{}@127.0.0.1", self.user));
+            .arg("-l")
+            .arg(&self.user)
+            .arg("127.0.0.1");
         if let Some(r) = remote {
             c.arg(r);
         }
@@ -137,24 +150,78 @@ impl Target {
     }
 
     fn run(&self, remote: &str, stdin_data: Option<&[u8]>) -> Result<Output> {
-        let mut cmd = self.command(Some(remote), true);
-        cmd.stdin(if stdin_data.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
+        let seconds = self.connect_timeout.clamp(30, 1800);
+        capture_ssh(
+            self.command(Some(remote), true),
+            stdin_data,
+            Duration::from_secs(seconds),
+        )?
+        .with_context(|| {
+            format!(
+                "SSH command timed out after {seconds}s on '{}'\n{}",
+                self.name,
+                ssh_hint(self)
+            )
         })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("cannot run {}", self.ssh.display()))?;
-        if let Some(data) = stdin_data {
-            if let Some(mut sin) = child.stdin.take() {
-                sin.write_all(data).context("cannot write to ssh stdin")?;
-            }
-        }
-        child.wait_with_output().context("failed waiting for ssh")
     }
+}
+
+fn capture_ssh(command: Command, data: Option<&[u8]>, timeout: Duration) -> Result<Option<Output>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const MAX_OUTPUT: u64 = 128 * 1024 * 1024;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut child = tokio::process::Command::from(command)
+                .kill_on_drop(true)
+                .stdin(if data.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("cannot start ssh")?;
+            let input = child.stdin.take();
+            let output = child.stdout.take().context("SSH stdout unavailable")?;
+            let mut errors = child.stderr.take().context("SSH stderr unavailable")?;
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let send = async move {
+                if let (Some(mut input), Some(data)) = (input, data) {
+                    input.write_all(data).await?;
+                }
+                std::io::Result::Ok(())
+            };
+            let receive = async { output.take(MAX_OUTPUT + 1).read_to_end(&mut stdout).await };
+            let diagnostics = async {
+                (&mut errors).take(16384).read_to_end(&mut stderr).await?;
+                tokio::io::copy(&mut errors, &mut tokio::io::sink()).await
+            };
+            let Ok((status, written, received, drained)) = tokio::time::timeout(timeout, async {
+                tokio::join!(child.wait(), send, receive, diagnostics)
+            })
+            .await
+            else {
+                let _ = child.kill().await;
+                return Ok(None);
+            };
+            let status = status?;
+            if received? as u64 > MAX_OUTPUT {
+                bail!("SSH response exceeds 128 MiB");
+            }
+            drained?;
+            if status.success() {
+                written.context("cannot write to ssh stdin")?;
+            }
+            Ok(Some(Output {
+                status,
+                stdout,
+                stderr,
+            }))
+        })
 }
 
 fn ssh_hint(t: &Target) -> String {
@@ -223,53 +290,137 @@ pub fn cmd_ssh(ctx: &Ctx, cfg: &Config, name: &str, command: &[String]) -> Resul
     Ok(code)
 }
 
-pub fn list_guest_apps(cfg: &Config, name: &str) -> Result<Vec<String>> {
-    let t = resolve_target(cfg, name)?;
-    let remote = "find /Applications \"$HOME/Applications\" /System/Applications -maxdepth 1 -name '*.app' -print 2>/dev/null | sed 's|.*/||; s|\\.app$||' | LC_ALL=C sort -u";
-    let out = t.run(remote, None)?;
-    check_ok(&t, &out, "listing applications")?;
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect())
+pub fn list_guest_apps(cfg: &Config, name: &str, user_only: bool) -> Result<Vec<String>> {
+    let target = resolve_target(cfg, name)?;
+    let extra = if user_only {
+        ""
+    } else {
+        " /System/Applications /System/Applications/Utilities"
+    };
+    let remote = format!(
+        r#"for dir in /Applications "$HOME/Applications"{extra}; do [ -d "$dir" ] || continue; find "$dir" -maxdepth 1 -name '*.app' -print0 || exit 1; done"#
+    );
+    let out = target.run(&remote, None)?;
+    check_ok(&target, &out, "listing applications")?;
+    Ok(parse_apps(&out.stdout))
 }
 
-/// List user-installed `.app` bundles in `/Applications` and `~/Applications` (excluding `/System/Applications`).
-pub fn list_user_apps(cfg: &Config, name: &str) -> Result<Vec<String>> {
-    let t = resolve_target(cfg, name)?;
-    let remote = "find /Applications \"$HOME/Applications\" -maxdepth 1 -name '*.app' -print 2>/dev/null | sed 's|.*/||; s|\\.app$||' | LC_ALL=C sort -u";
-    let out = t.run(remote, None)?;
-    check_ok(&t, &out, "listing user applications")?;
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect())
+fn parse_apps(output: &[u8]) -> Vec<String> {
+    let mut apps: Vec<_> = output
+        .split(|byte| *byte == 0)
+        .filter_map(|path| {
+            std::str::from_utf8(path)
+                .ok()?
+                .rsplit('/')
+                .next()?
+                .strip_suffix(".app")
+        })
+        .filter(|name| !name.trim().is_empty() && !name.chars().any(char::is_control))
+        .map(str::to_owned)
+        .collect();
+    apps.sort_unstable();
+    apps.dedup();
+    apps
 }
 
-pub fn cmd_apps(ctx: &Ctx, cfg: &Config, name: &str) -> Result<i32> {
-    let apps = list_guest_apps(cfg, name)?;
+pub fn cmd_apps(
+    ctx: &Ctx,
+    cfg: &Config,
+    name: &str,
+    user_only: bool,
+    search: Option<&str>,
+) -> Result<i32> {
+    let mut apps = list_guest_apps(cfg, name, user_only)?;
+    if let Some(query) = search {
+        let query = query.trim().to_lowercase();
+        apps.retain(|app| app.to_lowercase().contains(&query));
+    }
     if ctx.json {
         util::print_json(&json!({ "name": name, "apps": apps }))?;
     } else if apps.is_empty() {
-        println!("no applications found in /Applications on '{name}'");
+        println!("no matching applications on '{name}'");
     } else {
-        for a in &apps {
-            println!("{a}");
+        for app in apps {
+            println!("{app}");
         }
     }
     Ok(0)
 }
 
-pub fn cmd_open(ctx: &Ctx, cfg: &Config, name: &str, app: &[String]) -> Result<i32> {
-    let t = resolve_target(cfg, name)?;
+fn wait_for_login(target: &Target, seconds: u64) -> Result<()> {
+    let dir = paths::vm_dir(&target.name);
+    let check_guest = || -> Result<()> {
+        let current = state::read_state(&dir).map_err(anyhow::Error::msg)?;
+        if !current.is_some_and(|guest| {
+            guest.qemu_pid == target.qemu_pid
+                && guest.qemu_alive(&dir)
+                && (guest.ssh_port == 0 || guest.ssh_port == i64::from(target.port))
+        }) {
+            bail!(
+                "VM '{}' stopped or changed while waiting for SSH",
+                target.name
+            );
+        }
+        Ok(())
+    };
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < deadline {
+        check_guest()?;
+        let mut probe = target.command(Some("true"), true);
+        probe.env("LC_ALL", "C");
+        let Some(out) = capture_ssh(
+            probe,
+            None,
+            deadline.saturating_duration_since(Instant::now()),
+        )?
+        else {
+            break;
+        };
+        if out.status.success() {
+            return check_guest();
+        }
+        let reason = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(255)
+            || reason.contains("Permission denied")
+            || reason.contains("Host key verification failed")
+            || reason.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+        {
+            check_ok(target, &out, "checking SSH access")?;
+        }
+        std::thread::sleep(
+            Duration::from_secs(1).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    bail!(
+        "SSH did not become ready in {seconds}s\n{}",
+        ssh_hint(target)
+    )
+}
+
+pub fn cmd_open(
+    ctx: &Ctx,
+    cfg: &Config,
+    name: &str,
+    app: &[String],
+    wait: Option<u64>,
+    view: bool,
+) -> Result<i32> {
     let app_name = app.join(" ");
     let app_name = app_name.trim();
-    if app_name.is_empty() {
-        bail!("application name must not be empty");
+    if app_name.is_empty() || app_name.chars().any(char::is_control) {
+        bail!("application name must not be empty or contain control characters");
+    }
+    if wait.is_some() || view {
+        ssh_client(cfg)?;
+    }
+    if view {
+        memcmd::cmd_view(ctx, name, wait.is_some(), None)?;
+    } else if wait.is_some() {
+        vm::ensure_started(name)?;
+    }
+    let t = resolve_target(cfg, name)?;
+    if let Some(seconds) = wait {
+        wait_for_login(&t, seconds)?;
     }
     let remote = format!("open -a {}", util::shell_quote(app_name));
     let out = t.run(&remote, None)?;
@@ -412,7 +563,7 @@ pub fn cmd_screenshot(ctx: &Ctx, cfg: &Config, name: &str, out_path: &Path) -> R
                 .with_context(|| format!("cannot create {}", parent.display()))?;
         }
     }
-    fs::write(out_path, &out.stdout)
+    util::publish_file(out_path, true, |tmp| Ok(fs::write(tmp, &out.stdout)?))
         .with_context(|| format!("cannot write {}", out_path.display()))?;
     let abs = fs::canonicalize(out_path).unwrap_or_else(|_| out_path.to_path_buf());
     if ctx.json {
@@ -446,6 +597,39 @@ fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_deadline_covers_blocked_io_and_inherited_pipes() {
+        for remote in ["exec sleep 2", "sleep 2 &"] {
+            let mut command = Command::new("sh");
+            command.args(["-c", remote]);
+            let result = capture_ssh(
+                command,
+                Some(&vec![0; 2_000_000]),
+                Duration::from_millis(100),
+            );
+            assert!(result.unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn ssh_drains_large_diagnostics_while_sending_input() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 2000000 /dev/zero >&2; cat"]);
+        let input = vec![17; 2_000_000];
+        let out = capture_ssh(command, Some(&input), Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stderr.len(), 16384);
+        assert_eq!(out.stdout, input);
+    }
+
+    #[test]
+    fn application_list_keeps_unicode_and_rejects_control_characters() {
+        let apps = parse_apps("/Applications/Карты.app\0/System/Applications/Utilities/Terminal.app\0/X/Карты.app\0/X/a\nName=b.app\0".as_bytes());
+        assert_eq!(apps, ["Terminal", "Карты"]);
+    }
 
     #[test]
     fn png_dimensions_reads_ihdr() {

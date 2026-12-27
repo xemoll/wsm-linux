@@ -18,6 +18,7 @@ pub const MUTED: Color = Color::DarkGray;
 pub fn status_style(status: &str) -> (Color, &'static str) {
     match status {
         "running" => (GOOD, "●"),
+        "paused" => (WARN, "Ⅱ"),
         "starting" => (WARN, "◌"),
         "crashed" => (BAD, "✖"),
         "stale" => (BAD, "!"),
@@ -91,6 +92,7 @@ mod tests {
     #[test]
     fn status_glyphs_match_contract() {
         assert_eq!(status_style("running"), (GOOD, "●"));
+        assert_eq!(status_style("paused"), (WARN, "Ⅱ"));
         assert_eq!(status_style("starting"), (WARN, "◌"));
         assert_eq!(status_style("crashed"), (BAD, "✖"));
         assert_eq!(status_style("stale"), (BAD, "!"));

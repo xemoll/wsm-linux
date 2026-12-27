@@ -163,7 +163,7 @@ impl StatusFilter {
     pub fn matches(self, status: &str) -> bool {
         match self {
             StatusFilter::All => true,
-            StatusFilter::Running => matches!(status, "running" | "starting"),
+            StatusFilter::Running => matches!(status, "running" | "starting" | "paused"),
             StatusFilter::Stopped => matches!(status, "stopped" | "unknown"),
             StatusFilter::Problems => matches!(status, "crashed" | "stale"),
         }
@@ -273,15 +273,16 @@ impl EventScope {
 }
 
 /// Modal input prompt currently open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputKind {
     Search,
-    Clone { source_index: usize },
+    Clone { source: String },
 }
 
 /// Destructive confirmation targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAction {
+    Stop,
     Kill,
     Delete,
 }
@@ -290,16 +291,9 @@ impl ConfirmAction {
     /// Verb shown in the dialog title.
     pub fn verb(self) -> &'static str {
         match self {
+            ConfirmAction::Stop => "Stop",
             ConfirmAction::Kill => "Force stop",
             ConfirmAction::Delete => "Delete",
-        }
-    }
-
-    /// Action key handled on the confirm dialog.
-    pub fn hotkey(self) -> char {
-        match self {
-            ConfirmAction::Kill => 'K',
-            ConfirmAction::Delete => 'd',
         }
     }
 }
@@ -321,6 +315,20 @@ pub enum Overlay {
         line: InputLine,
         selected: usize,
     },
+    Apps {
+        name: String,
+        apps: Option<Vec<String>>,
+        line: InputLine,
+        selected: usize,
+    },
+}
+
+pub(crate) fn app_matches<'a>(apps: &'a [String], query: &str) -> Vec<&'a str> {
+    let query = query.trim().to_lowercase();
+    apps.iter()
+        .filter(|app| query.is_empty() || app.to_lowercase().contains(&query))
+        .map(String::as_str)
+        .collect()
 }
 
 impl Overlay {
@@ -384,11 +392,15 @@ impl Message {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Start,
+    Shutdown,
     Stop,
     Kill,
     Refresh,
     Pause(bool),
+    PauseVm(bool),
     View,
+    Desktop,
+    Apps,
     Ssh,
     Logs(LogKind),
     Tab(Tab),
@@ -405,8 +417,30 @@ pub enum Command {
 
 /// Description of a palette command for autocompletion.
 pub const PALETTE_COMMANDS: &[&str] = &[
-    "start", "stop", "kill", "refresh", "pause", "resume", "view", "ssh", "logs", "tab", "filter",
-    "sort", "search", "clear", "clone", "delete", "events", "help", "quit",
+    "start",
+    "shutdown",
+    "stop",
+    "kill",
+    "refresh",
+    "pause",
+    "resume",
+    "view",
+    "desktop",
+    "ssh",
+    "logs",
+    "tab",
+    "filter",
+    "sort",
+    "search",
+    "clear",
+    "clone",
+    "delete",
+    "events",
+    "help",
+    "quit",
+    "vm-pause",
+    "vm-resume",
+    "apps",
 ];
 
 /// Suggestions for the palette's current query.
@@ -430,12 +464,17 @@ pub fn parse_command(line: &str) -> Result<Command, String> {
     let arg = parts.next().unwrap_or("").trim();
     match name.as_str() {
         "start" | "boot" => Ok(Command::Start),
-        "stop" | "shutdown" => Ok(Command::Stop),
+        "shutdown" => Ok(Command::Shutdown),
+        "stop" => Ok(Command::Stop),
         "kill" => Ok(Command::Kill),
         "refresh" | "reload" => Ok(Command::Refresh),
         "pause" => Ok(Command::Pause(true)),
         "resume" => Ok(Command::Pause(false)),
+        "vm-pause" => Ok(Command::PauseVm(true)),
+        "vm-resume" => Ok(Command::PauseVm(false)),
         "view" | "vnc" => Ok(Command::View),
+        "desktop" => Ok(Command::Desktop),
+        "apps" => Ok(Command::Apps),
         "ssh" => Ok(Command::Ssh),
         "logs" | "log" => {
             if arg.is_empty() {
@@ -505,7 +544,7 @@ pub fn vm_matches(vm: &VmSummary, query: &str) -> bool {
 /// problems, then stopped/unknown.
 fn status_rank(status: &str) -> u8 {
     match status {
-        "running" => 0,
+        "running" | "paused" => 0,
         "starting" => 1,
         "stale" => 2,
         "crashed" => 3,
@@ -624,6 +663,7 @@ mod tests {
     fn filters_match_statuses() {
         assert!(StatusFilter::All.matches("stopped"));
         assert!(StatusFilter::Running.matches("starting"));
+        assert!(StatusFilter::Running.matches("paused"));
         assert!(!StatusFilter::Running.matches("crashed"));
         assert!(StatusFilter::Stopped.matches("unknown"));
         assert!(StatusFilter::Problems.matches("stale"));
@@ -688,6 +728,8 @@ mod tests {
     #[test]
     fn command_parsing() {
         assert_eq!(parse_command("start"), Ok(Command::Start));
+        assert_eq!(parse_command("shutdown"), Ok(Command::Shutdown));
+        assert_eq!(parse_command("desktop"), Ok(Command::Desktop));
         assert_eq!(
             parse_command(":tab monitor"),
             Ok(Command::Tab(Tab::Monitor))
@@ -713,6 +755,9 @@ mod tests {
             Ok(Command::Clone("copy-1".to_string()))
         );
         assert_eq!(parse_command("resume"), Ok(Command::Pause(false)));
+        assert_eq!(parse_command("vm-pause"), Ok(Command::PauseVm(true)));
+        assert_eq!(parse_command("vm-resume"), Ok(Command::PauseVm(false)));
+        assert_eq!(parse_command(":apps"), Ok(Command::Apps));
         assert!(parse_command("").is_err());
         assert!(parse_command("bogus").is_err());
         assert!(parse_command("tab nowhere").is_err());

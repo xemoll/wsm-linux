@@ -1,17 +1,12 @@
 //! macOS installation progress tracker & post-install checklist (`wsm-linux install`).
-//!
-//! Because macOS Recovery's on-screen ETA fluctuates wildly over VPN tunnels,
-//! `wsm-linux install status <vm>` measures actual `disk.qcow2` growth across two
-//! samples (or recorded history), estimates real remaining time, detects stalls,
-//! and prints the exact post-install checklist once the disk stops growing.
 
 use std::fs;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
-use hayate_proto::{config::Config, paths, state};
+use anyhow::{bail, Context, Result};
+use hayate_proto::{config::Config, paths, state, validate_vm_name};
 use hayate_share::protocol::{estimate_eta_secs, format_bytes, format_eta, format_rate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,6 +35,8 @@ pub fn target_bytes_for_macos(release: &str) -> u64 {
 /// High-level phase inferred from disk size and live growth rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InstallPhase {
+    Stopped,
+    NotSampled,
     NotStarted,
     Formatting,
     DownloadingAndExtracting,
@@ -50,6 +47,8 @@ pub enum InstallPhase {
 impl InstallPhase {
     pub fn as_str(self) -> &'static str {
         match self {
+            InstallPhase::Stopped => "stopped",
+            InstallPhase::NotSampled => "not-sampled",
             InstallPhase::NotStarted => "not-started",
             InstallPhase::Formatting => "formatting",
             InstallPhase::DownloadingAndExtracting => "installing",
@@ -60,20 +59,15 @@ impl InstallPhase {
 
     pub fn label(self) -> &'static str {
         match self {
-            InstallPhase::NotStarted => "Disk is empty (not formatted yet)",
-            InstallPhase::Formatting => "Disk formatted — preparing installer",
-            InstallPhase::DownloadingAndExtracting => "Downloading & extracting macOS",
+            InstallPhase::Stopped => "VM is stopped; no active installation",
+            InstallPhase::NotSampled => "Disk growth not sampled",
+            InstallPhase::NotStarted => "Very little data in the disk image",
+            InstallPhase::Formatting => "Small disk image; formatting may be in progress",
+            InstallPhase::DownloadingAndExtracting => "Disk image is growing",
             InstallPhase::StalledOrPaused => "No disk growth detected during sample window",
-            InstallPhase::LikelyComplete => "Base install size reached (ready to verify boot)",
+            InstallPhase::LikelyComplete => "Estimated size reached; check the installer in the VM",
         }
     }
-}
-
-/// One recorded disk-size sample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiskSample {
-    pub unix_ms: u64,
-    pub bytes: u64,
 }
 
 /// Computed progress report for a macOS VM installation.
@@ -95,27 +89,32 @@ impl InstallProgress {
         vm: &str,
         release: &str,
         running: bool,
-        first: DiskSample,
-        second: DiskSample,
+        first_bytes: u64,
+        disk_bytes: u64,
+        elapsed: Duration,
     ) -> Self {
         let target_bytes = target_bytes_for_macos(release);
-        let disk_bytes = second.bytes;
-        let dt_s = (second.unix_ms.saturating_sub(first.unix_ms) as f64 / 1000.0).max(0.001);
-        let delta_bytes = second.bytes.saturating_sub(first.bytes);
-        let bytes_per_sec = delta_bytes as f64 / dt_s;
+        let bytes_per_sec = if running && !elapsed.is_zero() {
+            disk_bytes.saturating_sub(first_bytes) as f64 / elapsed.as_secs_f64()
+        } else {
+            0.0
+        };
         let percent = if target_bytes > 0 {
             ((disk_bytes as f64 / target_bytes as f64) * 100.0).clamp(0.0, 100.0)
         } else {
             0.0
         };
         let remaining = target_bytes.saturating_sub(disk_bytes);
-        let eta_secs = if disk_bytes >= target_bytes {
-            Some(0)
-        } else {
+        let eta_secs = if remaining > 0 && bytes_per_sec > 0.0 {
             estimate_eta_secs(remaining, bytes_per_sec)
+        } else {
+            None
         };
-        let phase = classify_phase(disk_bytes, target_bytes, bytes_per_sec, running);
-
+        let phase = if running && elapsed.is_zero() {
+            InstallPhase::NotSampled
+        } else {
+            classify_phase(disk_bytes, target_bytes, bytes_per_sec, running)
+        };
         Self {
             vm: vm.to_string(),
             release: release.to_string(),
@@ -134,6 +133,7 @@ impl InstallProgress {
             "vm": self.vm,
             "release": self.release,
             "running": self.running,
+            "estimate_basis": "qcow2-file-size",
             "phase": self.phase.as_str(),
             "phase_label": self.phase.label(),
             "disk_bytes": self.disk_bytes,
@@ -153,13 +153,15 @@ pub fn classify_phase(
     bytes_per_sec: f64,
     running: bool,
 ) -> InstallPhase {
-    if disk_bytes < 512 * 1024 {
+    if !running {
+        InstallPhase::Stopped
+    } else if disk_bytes < 512 * 1024 {
         InstallPhase::NotStarted
     } else if disk_bytes >= target_bytes {
         InstallPhase::LikelyComplete
     } else if disk_bytes < 50 * 1024 * 1024 && bytes_per_sec < 1024.0 {
         InstallPhase::Formatting
-    } else if bytes_per_sec > 0.0 || !running {
+    } else if bytes_per_sec > 0.0 {
         InstallPhase::DownloadingAndExtracting
     } else {
         InstallPhase::StalledOrPaused
@@ -202,11 +204,9 @@ pub fn post_install_checklist(vm_name: &str, cfg: &Config) -> Vec<ChecklistItem>
         },
         ChecklistItem {
             id: "view_1080p",
-            title: "Open VM at 1920x1080 on secondary monitor",
-            command: format!(
-                "wsm-linux view {vm_name} --monitor DP-1 --workspace 12 --size 1920x1080"
-            ),
-            note: "Set Display resolution to 1920x1080 inside macOS System Settings > Displays.".into(),
+            title: "Open the VM desktop (VNC)",
+            command: format!("wsm-linux view {vm_name}"),
+            note: "For GTK or SDL, use the existing QEMU window instead.".into(),
         },
         ChecklistItem {
             id: "enable_ssh",
@@ -226,7 +226,7 @@ pub fn post_install_checklist(vm_name: &str, cfg: &Config) -> Vec<ChecklistItem>
             id: "voice_audio",
             title: "Verify audio & voice input (microphone)",
             command: format!("wsm-linux up {vm_name} --audio-on --audio-device usb-audio"),
-            note: "macOS System Settings > Sound > Output/Input > QEMU USB Audio (works natively without kexts, supports Dictation/Siri).".into(),
+            note: "Optional, on the next boot. Check output and input in System Settings > Sound.".into(),
         },
         ChecklistItem {
             id: "input_clipboard",
@@ -242,77 +242,77 @@ pub fn post_install_checklist(vm_name: &str, cfg: &Config) -> Vec<ChecklistItem>
         },
         ChecklistItem {
             id: "hugepages",
-            title: "Unlock 2 MiB hugepages pool",
-            command: "sudo chown root:kvm /dev/hugepages && sudo chmod 1775 /dev/hugepages".into(),
-            note: "Allows QEMU to use reserved 2 MiB hugepages instead of duplicating anonymous RAM.".into(),
+            title: "Check optional hugepages support",
+            command: "wsm-linux doctor".into(),
+            note: "A reserved hugepage pool is optional. Check the plan before changing host settings.".into(),
         },
     ]
 }
 
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn disk_bytes_at(path: &Path) -> u64 {
-    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
-}
-
-/// CLI handler for `wsm-linux install status <name> [--release sonoma] [--sample-s 5]`.
 pub fn cmd_status(ctx: &Ctx, name: &str, release: &str, sample_s: u64) -> Result<i32> {
+    validate_vm_name(name).map_err(anyhow::Error::msg)?;
     let vm_dir = paths::vm_dir(name);
-    let disk_path = vm_dir.join("disk.qcow2");
-    if !disk_path.exists() {
-        return Err(anyhow!(
-            "disk image not found for VM '{name}': {}",
-            disk_path.display()
-        ));
-    }
-    let running = state::read_state(&vm_dir)
-        .ok()
-        .flatten()
-        .map(|s| state::pid_alive(s.qemu_pid) || state::pid_alive(s.pid))
-        .unwrap_or(false);
-
-    let first = DiskSample {
-        unix_ms: now_unix_ms(),
-        bytes: disk_bytes_at(&disk_path),
+    let disk_path = super::vm::disk_path(&vm_dir)?;
+    let disk = || -> Result<fs::Metadata> {
+        let meta = fs::metadata(&disk_path)
+            .with_context(|| format!("cannot inspect {}", disk_path.display()))?;
+        if !meta.is_file() {
+            bail!("not a disk file: {}", disk_path.display());
+        }
+        Ok(meta)
     };
-    if running && sample_s > 0 {
+    let live_pid = || {
+        state::read_state(&vm_dir)
+            .map(|guest| {
+                guest
+                    .filter(|guest| guest.qemu_alive(&vm_dir))
+                    .map(|guest| guest.qemu_pid)
+            })
+            .map_err(anyhow::Error::msg)
+    };
+    let pid = live_pid()?;
+    let first = disk()?;
+    let start = Instant::now();
+    let (running, bytes, elapsed) = if pid.is_some() && sample_s > 0 {
         thread::sleep(Duration::from_secs(sample_s.min(30)));
-    }
-    let second = DiskSample {
-        unix_ms: now_unix_ms(),
-        bytes: disk_bytes_at(&disk_path),
+        let second = disk()?;
+        let current = live_pid()?;
+        if (first.dev(), first.ino()) != (second.dev(), second.ino())
+            || (current.is_some() && current != pid)
+        {
+            bail!("VM or disk changed during sampling; run install status again");
+        }
+        (current.is_some(), second.len(), start.elapsed())
+    } else {
+        (pid.is_some(), first.len(), Duration::ZERO)
     };
-
-    let progress = InstallProgress::from_samples(name, release, running, first, second);
+    let progress =
+        InstallProgress::from_samples(name, release, running, first.len(), bytes, elapsed);
     if ctx.json {
         util::print_json(&progress.to_json())?;
         return Ok(0);
     }
     println!("wsm-linux install status  vm={name}  release={release}  running={running}");
-    println!("  phase     {}", progress.phase.label());
+    println!("  estimate  {}", progress.phase.label());
+    println!("  Based on QCOW2 file size, not installer progress. Check the guest to confirm.");
     println!(
-        "  progress  {} ({} / {})",
+        "  disk size {} ({} / {})",
         progress_bar(progress.percent, 28),
         format_bytes(progress.disk_bytes),
         format_bytes(progress.target_bytes)
     );
-    println!("  speed     {}", format_rate(progress.bytes_per_sec));
+    if running && !elapsed.is_zero() {
+        println!("  growth    {}", format_rate(progress.bytes_per_sec));
+    }
     if let Some(eta) = progress.eta_secs {
-        println!("  eta       ~{}", format_eta(eta));
-    } else {
-        println!("  eta       waiting for disk growth");
+        println!("  time to estimated disk size  ~{}", format_eta(eta));
     }
     Ok(0)
 }
 
 /// CLI handler for `wsm-linux install guide <name>`.
 pub fn cmd_guide(ctx: &Ctx, cfg: &Config, name: &str) -> Result<i32> {
+    validate_vm_name(name).map_err(anyhow::Error::msg)?;
     let items = post_install_checklist(name, cfg);
     if ctx.json {
         let arr: Vec<Value> = items
@@ -361,22 +361,31 @@ mod tests {
             InstallPhase::StalledOrPaused
         );
         assert_eq!(
-            classify_phase(SONOMA_TARGET_BYTES + 1, SONOMA_TARGET_BYTES, 0.0, false),
+            classify_phase(SONOMA_TARGET_BYTES + 1, SONOMA_TARGET_BYTES, 0.0, true),
             InstallPhase::LikelyComplete
         );
     }
 
     #[test]
     fn progress_and_eta_calculation() {
-        let first = DiskSample {
-            unix_ms: 1_000,
-            bytes: 3_500_000_000,
+        let sample = |running, elapsed| {
+            InstallProgress::from_samples(
+                "macos",
+                "sonoma",
+                running,
+                3_500_000_000,
+                3_520_000_000,
+                elapsed,
+            )
         };
-        let second = DiskSample {
-            unix_ms: 6_000,
-            bytes: 3_520_000_000,
-        };
-        let p = InstallProgress::from_samples("macos", "sonoma", true, first, second);
+        let stopped = sample(false, Duration::from_secs(5));
+        assert_eq!(stopped.phase, InstallPhase::Stopped);
+        assert_eq!(stopped.eta_secs, None);
+        assert_eq!(stopped.bytes_per_sec, 0.0);
+        let instant = sample(true, Duration::ZERO);
+        assert_eq!(instant.phase, InstallPhase::NotSampled);
+        assert_eq!(instant.eta_secs, None);
+        let p = sample(true, Duration::from_secs(5));
         assert_eq!(p.phase, InstallPhase::DownloadingAndExtracting);
         assert!((p.bytes_per_sec - 4_000_000.0).abs() < 1.0);
         assert!(p.eta_secs.unwrap() > 2000);
@@ -395,5 +404,8 @@ mod tests {
         assert!(list.len() >= 5);
         assert!(list.iter().any(|i| i.id == "transfer_port"));
         assert!(list.iter().any(|i| i.id == "hugepages"));
+        assert!(list
+            .iter()
+            .all(|item| item.command.starts_with("wsm-linux ") && !item.command.contains("DP-1")));
     }
 }

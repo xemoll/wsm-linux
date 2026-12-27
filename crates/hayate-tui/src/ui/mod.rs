@@ -149,17 +149,22 @@ fn render_header(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
-    let line = if let Some(msg) = &app.message {
-        if msg.is_fresh() {
-            Line::from(Span::styled(
-                format!(" {}", msg.text),
-                Style::default()
-                    .fg(theme::message_color(msg.level))
-                    .add_modifier(Modifier::BOLD),
-            ))
-        } else {
-            default_footer(app)
-        }
+    let line = if let Some(msg) = app.message.as_ref().filter(|msg| msg.is_fresh()) {
+        Line::from(Span::styled(
+            format!(" {}", msg.text),
+            Style::default()
+                .fg(theme::message_color(msg.level))
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else if let Some(label) = app.busy() {
+        Line::from(format!(
+            " {label}{}",
+            if app.should_quit {
+                " · quitting when finished"
+            } else {
+                ""
+            }
+        ))
     } else {
         default_footer(app)
     };
@@ -170,7 +175,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
 pub fn default_footer(app: &App) -> Line<'static> {
     let text = match app.tab {
         Tab::Vms => {
-            " ↑↓/jk select · Enter/s start · x stop · K kill · c clone · d delete · / search · ? help · q quit"
+            " ↑↓ select · V desktop · A apps · S shutdown · ? help · q quit · P/R pause/resume · / search"
         }
         Tab::Monitor => " m monitor · 1 VMs · 2 Monitor · 3 Events · 4 Logs · 5 Share · 6 Help · : command",
         Tab::Events => " ↑↓ scroll · PgUp/PgDn page · a scope (selected/all) · e events · ? help · q quit",

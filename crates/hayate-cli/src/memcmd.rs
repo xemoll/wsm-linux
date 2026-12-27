@@ -4,12 +4,13 @@
 use anyhow::{anyhow, bail, Context, Result};
 use hayate_proto::engine;
 use hayate_proto::paths;
-use hayate_proto::state;
+use hayate_proto::state::{self, parse_vnc_endpoint};
 use hayate_proto::validate_vm_name;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+use super::vm::run_qemu_img;
 use super::{util, Ctx, QmpCmd, SnapshotCmd};
 
 fn ensure_name(name: &str) -> Result<()> {
@@ -18,26 +19,6 @@ fn ensure_name(name: &str) -> Result<()> {
 
 fn format_kib(kib: u64) -> String {
     util::human_bytes(kib.saturating_mul(1024))
-}
-
-fn run_qemu_img(args: &[&str]) -> Result<std::process::Output> {
-    let bin = hayate_setup::find_qemu_img().ok_or_else(|| {
-        anyhow!(
-            "qemu-img not found — install qemu-img (Arch: `sudo pacman -S qemu-img` or qemu-full)"
-        )
-    })?;
-    let out = Command::new(&bin)
-        .args(args)
-        .output()
-        .with_context(|| format!("cannot run {}", bin.display()))?;
-    if !out.status.success() {
-        bail!(
-            "qemu-img {} failed: {}",
-            args.first().copied().unwrap_or(""),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(out)
 }
 
 /// `wsm-linux memory [--pid N]` — inspect KSM, zram, zswap, THP, hugepages and optional process RSS.
@@ -49,11 +30,10 @@ pub fn cmd_memory(ctx: &Ctx, pid: Option<u32>, vm: Option<&str>) -> Result<i32> 
             let st = state::read_state(&paths::vm_dir(name))
                 .map_err(|e| anyhow!(e))?
                 .ok_or_else(|| anyhow!("no state for VM '{name}'"))?;
-            let p = if st.qemu_pid > 0 { st.qemu_pid } else { st.pid };
-            if p <= 0 {
-                bail!("VM '{name}' has no recorded PID");
+            if !st.qemu_alive(&paths::vm_dir(name)) {
+                bail!("VM '{name}' is not running");
             }
-            Some(p as u32)
+            Some(st.qemu_pid as u32)
         }
         (None, None) => None,
     };
@@ -181,10 +161,11 @@ pub fn cmd_memory(ctx: &Ctx, pid: Option<u32>, vm: Option<&str>) -> Result<i32> 
 fn qmp_socket_for_vm(name: &str) -> Result<PathBuf> {
     ensure_name(name)?;
     let vm_dir = paths::vm_dir(name);
-    if let Ok(Some(st)) = state::read_state(&vm_dir) {
-        if !st.qmp.is_empty() {
-            return Ok(PathBuf::from(st.qmp));
-        }
+    if !state::read_state(&vm_dir)
+        .map_err(anyhow::Error::msg)?
+        .is_some_and(|vm| vm.qemu_alive(&vm_dir))
+    {
+        bail!("VM '{name}' is not running");
     }
     Ok(vm_dir.join("qmp.sock"))
 }
@@ -200,6 +181,8 @@ pub fn cmd_qmp(ctx: &Ctx, name: &str, timeout_ms: u64, cmd: &QmpCmd) -> Result<i
     }
     let val: Value = match cmd {
         QmpCmd::Status => engine::qmp(&sock, "status", Some(timeout_ms))?,
+        QmpCmd::Pause => engine::qmp(&sock, "pause", Some(timeout_ms))?,
+        QmpCmd::Resume => engine::qmp(&sock, "resume", Some(timeout_ms))?,
         QmpCmd::Powerdown => engine::qmp(&sock, "powerdown", Some(timeout_ms))?,
         QmpCmd::Reset => engine::qmp(&sock, "reset", Some(timeout_ms))?,
         QmpCmd::Balloon { mib: None } => engine::qmp(&sock, "balloon", Some(timeout_ms))?,
@@ -223,12 +206,19 @@ pub fn cmd_qmp(ctx: &Ctx, name: &str, timeout_ms: u64, cmd: &QmpCmd) -> Result<i
         QmpCmd::Hmp { command } => {
             engine::qmp_with_args(&sock, "hmp", &["--command", command], Some(timeout_ms))?
         }
-        QmpCmd::Raw { json } => {
-            engine::qmp_with_args(&sock, "execute", &["--json", json], Some(timeout_ms))?
+        QmpCmd::Raw { request } => {
+            engine::qmp_with_args(&sock, "execute", &["--json", request], Some(timeout_ms))?
         }
     };
     if ctx.json {
         util::print_json(&val)?;
+    } else if matches!(cmd, QmpCmd::Powerdown) {
+        println!("Shutdown requested for '{name}'. Check `wsm-linux status {name}`; the guest may require confirmation.");
+    } else if matches!(cmd, QmpCmd::Pause | QmpCmd::Resume) {
+        println!(
+            "'{name}' is {}",
+            val["status"]["status"].as_str().unwrap_or("unknown")
+        );
     } else {
         println!("{}", serde_json::to_string_pretty(&val)?);
     }
@@ -247,35 +237,11 @@ fn validate_tag(tag: &str) -> Result<()> {
     Ok(())
 }
 
-fn ensure_vm_stopped(name: &str) -> Result<PathBuf> {
-    ensure_name(name)?;
-    let vm_dir = paths::vm_dir(name);
-    let disk = vm_dir.join("disk.qcow2");
-    if !disk.is_file() {
-        bail!("disk not found: {}", disk.display());
-    }
-    if let Some(st) = state::read_state(&vm_dir).map_err(|e| anyhow!(e))? {
-        if state::pid_alive(st.engine_pid)
-            || state::pid_alive(st.qemu_pid)
-            || state::pid_alive(st.pid)
-        {
-            bail!(
-                "'{name}' is running — stop it with `wsm-linux stop {name}` before modifying snapshots"
-            );
-        }
-    }
-    Ok(disk)
-}
-
-/// `hayate snapshot <name> <list|create|restore|delete>`.
 pub fn cmd_snapshot(ctx: &Ctx, name: &str, cmd: &SnapshotCmd) -> Result<i32> {
     match cmd {
         SnapshotCmd::List => {
             ensure_name(name)?;
-            let disk = paths::vm_dir(name).join("disk.qcow2");
-            if !disk.is_file() {
-                bail!("disk not found: {}", disk.display());
-            }
+            let disk = super::vm::existing_disk(&paths::vm_dir(name))?;
             let out = run_qemu_img(&["snapshot", "-l", disk.to_str().unwrap_or("")])?;
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
             if ctx.json {
@@ -289,7 +255,7 @@ pub fn cmd_snapshot(ctx: &Ctx, name: &str, cmd: &SnapshotCmd) -> Result<i32> {
         }
         SnapshotCmd::Create { tag } => {
             validate_tag(tag)?;
-            let disk = ensure_vm_stopped(name)?;
+            let (disk, _lock) = super::vm::stopped_disk(name)?;
             run_qemu_img(&["snapshot", "-c", tag, disk.to_str().unwrap_or("")])?;
             if ctx.json {
                 util::print_json(&json!({ "name": name, "tag": tag, "created": true }))?;
@@ -300,7 +266,7 @@ pub fn cmd_snapshot(ctx: &Ctx, name: &str, cmd: &SnapshotCmd) -> Result<i32> {
         }
         SnapshotCmd::Restore { tag } => {
             validate_tag(tag)?;
-            let disk = ensure_vm_stopped(name)?;
+            let (disk, _lock) = super::vm::stopped_disk(name)?;
             run_qemu_img(&["snapshot", "-a", tag, disk.to_str().unwrap_or("")])?;
             if ctx.json {
                 util::print_json(&json!({ "name": name, "tag": tag, "restored": true }))?;
@@ -311,7 +277,7 @@ pub fn cmd_snapshot(ctx: &Ctx, name: &str, cmd: &SnapshotCmd) -> Result<i32> {
         }
         SnapshotCmd::Delete { tag } => {
             validate_tag(tag)?;
-            let disk = ensure_vm_stopped(name)?;
+            let (disk, _lock) = super::vm::stopped_disk(name)?;
             run_qemu_img(&["snapshot", "-d", tag, disk.to_str().unwrap_or("")])?;
             if ctx.json {
                 util::print_json(&json!({ "name": name, "tag": tag, "deleted": true }))?;
@@ -323,34 +289,21 @@ pub fn cmd_snapshot(ctx: &Ctx, name: &str, cmd: &SnapshotCmd) -> Result<i32> {
     }
 }
 
-/// Convert QEMU's `-vnc HOST:DISPLAY` (e.g. `127.0.0.1:0`) into `HOST:PORT` (e.g. `127.0.0.1:5900`).
-pub fn parse_vnc_endpoint(vnc: &str) -> Option<(String, u16)> {
-    let trimmed = vnc.trim();
-    if trimmed.is_empty() {
-        return None;
+fn placement_name(name: &str) -> Result<&str> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || "._-:+".contains(ch))
+    {
+        bail!("invalid Hyprland monitor or workspace name");
     }
-    let (host, disp_str) = trimmed.rsplit_once(':')?;
-    let disp: u16 = disp_str.parse().ok()?;
-    let port = 5900u16.checked_add(disp)?;
-    let host = if host.is_empty() {
-        "127.0.0.1".to_string()
-    } else {
-        host.to_string()
-    };
-    Some((host, port))
+    Ok(name)
 }
 
-fn find_vnc_viewer() -> Option<(&'static str, PathBuf)> {
-    let path_var = std::env::var_os("PATH")?;
-    for name in ["vncviewer", "wlvncc", "gvncviewer", "remmina", "krdc"] {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some((name, candidate));
-            }
-        }
-    }
-    None
+pub(crate) fn find_vnc_viewer() -> Option<(&'static str, PathBuf)> {
+    ["vncviewer", "wlvncc", "gvncviewer", "remmina", "krdc"]
+        .into_iter()
+        .find_map(|name| hayate_setup::find_tool(name).map(|path| (name, path)))
 }
 
 /// `wsm-linux view <name>` — open the VM's VNC display in an installed viewer.
@@ -359,24 +312,41 @@ fn find_vnc_viewer() -> Option<(&'static str, PathBuf)> {
 pub fn cmd_view(
     ctx: &Ctx,
     name: &str,
-    monitor: Option<&str>,
-    workspace: Option<&str>,
-    size: &str,
-    fullscreen: bool,
+    start: bool,
+    viewer: Option<&super::ViewerCli>,
 ) -> Result<i32> {
     ensure_name(name)?;
     let vm_dir = paths::vm_dir(name);
-    let st = state::read_state(&vm_dir)
-        .map_err(|e| anyhow!(e))?
-        .ok_or_else(|| anyhow!("no state for VM '{name}' — start it with `wsm-linux up {name}`"))?;
-    if !state::pid_alive(st.qemu_pid) && !state::pid_alive(st.pid) {
-        bail!("VM '{name}' is not running — start it with `wsm-linux up {name}`");
+    let running = state::read_state(&vm_dir)
+        .map_err(anyhow::Error::msg)?
+        .filter(|vm| vm.qemu_alive(&vm_dir));
+    let (vnc, argv) = match running {
+        Some(vm) => (vm.vnc, vm.argv),
+        None if start => {
+            let plan = super::plan_audit::load_plan(&vm_dir.join("plan.json"))
+                .with_context(|| format!("prepare a saved plan with `wsm-linux up {name}`"))?;
+            let vnc = plan["vnc"].as_str().unwrap_or_default();
+            (vnc.to_owned(), hayate_proto::plan_report::argv_strings(&plan))
+        }
+        None => bail!("VM '{name}' is not running — use `wsm-linux view {name} --start` with a saved plan or `wsm-linux up {name}`"),
+    };
+    if !argv.iter().any(|arg| arg == "-vnc") {
+        if viewer.is_some() {
+            bail!("VM '{name}' has no VNC display in its launch arguments");
+        }
+        if start {
+            super::vm::ensure_started(name)?;
+        }
+        return Ok(0);
     }
-    let Some((host, port)) = parse_vnc_endpoint(&st.vnc) else {
-        bail!(
-            "VM '{name}' has no VNC display configured (vnc='{}')",
-            st.vnc
-        );
+    if !argv
+        .windows(2)
+        .any(|args| args[0] == "-vnc" && args[1] == vnc)
+    {
+        bail!("VM '{name}' has inconsistent VNC settings in its launch arguments");
+    }
+    let Some((host, port)) = parse_vnc_endpoint(&vnc) else {
+        bail!("VM '{name}' has no VNC display configured (vnc='{vnc}')");
     };
     let endpoint = format!("{host}:{port}");
     let Some((viewer_name, viewer_bin)) = find_vnc_viewer() else {
@@ -390,85 +360,43 @@ pub fn cmd_view(
             return Ok(1);
         }
         bail!(
-            "no VNC viewer found in PATH (VM '{name}' is listening on {endpoint})\n  install one with: sudo pacman -S tigervnc\n  then run: wsm-linux view {name}"
+            "no VNC viewer found for '{name}' ({endpoint}) — install TigerVNC (vncviewer) and try again"
         );
     };
 
-    // Prefer Hyprland non-intrusive placement when --monitor is requested.
-    if let Some(mon) = monitor {
-        let has_hyprctl = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-            && Command::new("which")
-                .arg("hyprctl")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-        if has_hyprctl {
-            let mut rules = vec![format!("monitor {mon}"), "noinitialfocus".to_string()];
-            if let Some(ws) = workspace {
-                rules.push(format!("workspace {ws} silent"));
-            }
-            let viewer_cmd = match viewer_name {
-                "remmina" => format!("{} -c vnc://{endpoint}", viewer_bin.display()),
-                "krdc" => format!("{} vnc://{endpoint}", viewer_bin.display()),
-                "vncviewer" => format!(
-                    "{} -Shared -PreferredEncoding=Raw -PointerEventInterval=4 -geometry={size} -DesktopSize={size} -RemoteResize=1{} {endpoint}",
-                    viewer_bin.display(),
-                    if fullscreen { " -FullScreen=1" } else { "" }
-                ),
-                _ => format!("{} {endpoint}", viewer_bin.display()),
-            };
-            let exec_arg = format!("[{}] {}", rules.join("; "), viewer_cmd);
-            let lua_arg = format!(
-                "hl.dispatch(hl.dsp.exec_cmd({}))",
-                serde_json::to_string(&exec_arg).unwrap_or_else(|_| format!("\"{exec_arg}\""))
-            );
-            let out_lua = Command::new("hyprctl").arg("eval").arg(&lua_arg).output();
-            let lua_ok = out_lua
-                .as_ref()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            let ok = if lua_ok {
-                true
-            } else {
-                Command::new("hyprctl")
-                    .arg("dispatch")
-                    .arg("exec")
-                    .arg(&exec_arg)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
-            };
-            if ok {
-                if ctx.json {
-                    util::print_json(&json!({
-                        "name": name,
-                        "vnc": endpoint,
-                        "viewer": viewer_name,
-                        "monitor": mon,
-                        "workspace": workspace,
-                        "no_focus_steal": true,
-                    }))?;
-                } else {
-                    println!("opened '{name}' ({endpoint}) in {viewer_name} on monitor {mon} (no focus steal)");
-                }
-                return Ok(0);
-            }
-            let msg = out_lua
-                .ok()
-                .map(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                    if !e.is_empty() {
-                        e
-                    } else {
-                        s
-                    }
-                })
-                .unwrap_or_default();
-            bail!("failed to place {viewer_name} on monitor '{mon}' via hyprctl ({msg}) — refusing to open on the active monitor");
+    let size = viewer.map_or(super::DEFAULT_VIEW_SIZE, |opts| opts.size.as_str());
+    let fullscreen = viewer.is_some_and(|opts| opts.fullscreen);
+    let monitor = viewer.and_then(|opts| opts.monitor.as_deref());
+    let workspace = viewer.and_then(|opts| opts.workspace.as_deref());
+    let valid_size = size.split_once('x').is_some_and(|(width, height)| {
+        [width, height]
+            .iter()
+            .all(|value| value.parse::<u16>().is_ok_and(|n| n > 0))
+    });
+    if !valid_size {
+        bail!("invalid viewer size: expected WIDTHxHEIGHT, e.g. 1280x720");
+    }
+    let placement = if let Some(mon) = monitor {
+        placement_name(mon)?;
+        workspace.map(placement_name).transpose()?;
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+            bail!("--monitor requires Hyprland; omit --monitor to open the viewer here");
+        }
+        let hyprctl = hayate_setup::find_tool("hyprctl")
+            .context("--monitor requires hyprctl; omit --monitor to open the viewer here")?;
+        Some((mon, hyprctl))
+    } else {
+        None
+    };
+    if start {
+        super::vm::ensure_started(name)?;
+        if !state::read_state(&vm_dir)
+            .map_err(anyhow::Error::msg)?
+            .is_some_and(|vm| vm.vnc == vnc && vm.qemu_alive(&vm_dir))
+        {
+            bail!("VM '{name}' stopped or its display changed while starting");
         }
     }
-
     let mut cmd = Command::new(&viewer_bin);
     match viewer_name {
         "remmina" => {
@@ -487,13 +415,72 @@ pub fn cmd_view(
             if fullscreen {
                 cmd.arg("-FullScreen=1");
             }
-            cmd.arg(&endpoint);
+            cmd.arg(format!("{host}::{port}"));
         }
         _ => {
             cmd.arg(&endpoint);
         }
     }
+    if let Some((mon, hyprctl_bin)) = placement {
+        let mut rules = vec![format!("monitor {mon}"), "noinitialfocus".to_string()];
+        if let Some(ws) = workspace {
+            rules.push(format!("workspace {ws} silent"));
+        }
+        let viewer_cmd = std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
+            .map(|arg| {
+                arg.to_str()
+                    .map(util::shell_quote)
+                    .context("Hyprland requires UTF-8 viewer arguments")
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join(" ");
+        let exec_arg = format!("[{}] {}", rules.join("; "), viewer_cmd);
+        let lua_arg = format!(
+            "hl.dispatch(hl.dsp.exec_cmd({}))",
+            serde_json::to_string(&exec_arg)?
+        );
+        let mut hyprctl = Command::new(&hyprctl_bin);
+        hyprctl.env_remove("WSM_OSK");
+        let output = hyprctl
+            .args(["eval", &lua_arg])
+            .output()
+            .context("cannot run hyprctl")?;
+        if !output.status.success() {
+            let fallback = Command::new(hyprctl_bin)
+                .env_remove("WSM_OSK")
+                .args(["dispatch", "exec", &exec_arg])
+                .output()
+                .context("cannot run hyprctl dispatch")?;
+            if !fallback.status.success() {
+                bail!(
+                    "failed to place {viewer_name} on monitor '{mon}' via hyprctl: {} {}",
+                    String::from_utf8_lossy(&fallback.stdout).trim(),
+                    String::from_utf8_lossy(&fallback.stderr).trim()
+                );
+            }
+        }
+        if ctx.json {
+            util::print_json(&json!({
+                "name": name,
+                "vnc": endpoint,
+                "viewer": viewer_name,
+                "monitor": mon,
+                "workspace": workspace,
+                "no_focus_steal": true,
+            }))?;
+        } else {
+            println!(
+                "opened '{name}' ({endpoint}) in {viewer_name} on monitor {mon} (no focus steal)"
+            );
+        }
+        return Ok(0);
+    }
     let child = cmd
+        .env_remove("WSM_OSK")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("cannot launch {viewer_name} for {endpoint}"))?;
     if ctx.json {
@@ -530,6 +517,15 @@ mod tests {
         assert_eq!(parse_vnc_endpoint(":1"), Some(("127.0.0.1".into(), 5901)));
         assert_eq!(parse_vnc_endpoint(""), None);
         assert_eq!(parse_vnc_endpoint("bad"), None);
+        assert_eq!(parse_vnc_endpoint("-bad:0"), None);
+        assert_eq!(parse_vnc_endpoint("localhost:65535"), None);
+        assert_eq!(
+            parse_vnc_endpoint("[::1]:3,share=force-shared"),
+            Some(("[::1]".into(), 5903))
+        );
+        assert!(placement_name("DP-1").is_ok());
+        assert!(placement_name("name:guest").is_ok());
+        assert!(placement_name("1] other").is_err());
     }
 
     #[test]

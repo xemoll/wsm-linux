@@ -254,6 +254,9 @@ impl Config {
         if self.ssh_port == 0 {
             errs.push("ssh_port must be in 1..=65535".into());
         }
+        if self.ssh.port == 0 {
+            errs.push("ssh.port must be in 1..=65535".into());
+        }
         if self.share.transfer_port == 0 {
             errs.push("share.transfer_port must be in 1..=65535".into());
         }
@@ -386,10 +389,14 @@ mod tests {
             profile: "rocket".into(),
             cache: "max".into(),
             ssh_port: 0,
+            ssh: SshConfig {
+                port: 0,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let errs = c.validate().unwrap_err();
-        assert_eq!(errs.len(), 3, "{errs:?}");
+        assert_eq!(errs.len(), 4, "{errs:?}");
     }
 
     #[test]

@@ -361,7 +361,7 @@ int qmp_cli(int argc, char** argv) {
     Args a = parse_args(argc, argv, 2);
     std::string socket_path = a.get("socket");
     if (socket_path.empty()) {
-        std::fprintf(stderr, "usage: hayate-engine qmp --socket PATH [--timeout MS] <status|quit|ping> | execute --json JSON\n");
+        std::fprintf(stderr, "usage: hayate-engine qmp --socket PATH [--timeout MS] <status|pause|resume|quit|ping> | execute --json JSON\n");
         return 2;
     }
     int timeout_ms = 3000;
@@ -384,11 +384,36 @@ int qmp_cli(int argc, char** argv) {
         std::fprintf(stderr, "%s\n", err.c_str());
         return 1;
     }
-    if (cmd == "ping" || cmd == "status") {
+    if (cmd == "ping" || cmd == "status" || cmd == "pause" || cmd == "resume") {
         std::string status;
         if (!q.query_status(status, err)) {
             std::fprintf(stderr, "%s\n", err.c_str());
             return 1;
+        }
+        if (cmd == "pause" || cmd == "resume") {
+            const auto current = [&status]() {
+                const auto value = json_parse(status);
+                const auto* field = value.find("status");
+                return field ? field->as_string("") : std::string{};
+            };
+            const auto before = current();
+            if (before != "running" && before != "paused") {
+                std::fprintf(stderr, "cannot %s VM in QMP state '%s'\n", cmd.c_str(), before.c_str());
+                return 1;
+            }
+            const std::string wanted = cmd == "pause" ? "paused" : "running";
+            if (before != wanted) {
+                std::string reply;
+                const auto* request = cmd == "pause" ? R"({"execute":"stop"})" : R"({"execute":"cont"})";
+                if (!q.command(request, reply, err) || !q.query_status(status, err)) {
+                    std::fprintf(stderr, "%s\n", err.c_str());
+                    return 1;
+                }
+                if (current() != wanted) {
+                    std::fprintf(stderr, "QMP did not confirm %s: %s\n", cmd.c_str(), status.c_str());
+                    return 1;
+                }
+            }
         }
         auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
         JsonWriter w;

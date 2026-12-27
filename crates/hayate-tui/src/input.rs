@@ -179,6 +179,13 @@ impl InputLine {
         true
     }
 
+    pub fn delete_word_left(&mut self) {
+        let end = self.byte_offset();
+        if self.word_left() {
+            self.value.replace_range(self.byte_offset()..end, "");
+        }
+    }
+
     /// Move the cursor one word left (Alt+Left / Ctrl+Left).
     pub fn word_left(&mut self) -> bool {
         if self.cursor == 0 {

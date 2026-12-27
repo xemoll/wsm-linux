@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use super::{util, Ctx};
 
-fn load_plan(path: &Path) -> Result<Value> {
+pub(crate) fn load_plan(path: &Path) -> Result<Value> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("cannot read plan file {}", path.display()))?;
     let value: Value = serde_json::from_str(&text)

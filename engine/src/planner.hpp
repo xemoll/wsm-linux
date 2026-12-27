@@ -23,6 +23,7 @@ struct PlanSpec {
     std::string resolution = "1920x1080"; // WxH (applied via VGA EDID/xres/yres)
     std::string vnc = "127.0.0.1:0";
     int ssh_port = 2222;
+    int guest_ssh_port = 22;
     int audio = -1;     // -1 auto, 0 off, 1 on
     std::string audio_backend = "auto";  // auto | pipewire | pa | alsa | none
     std::string audio_device = "usb-audio"; // usb-audio | hda | both
@@ -63,6 +64,7 @@ struct Plan {
     int vcpus = 0;
     int memory_mib = 0;
     int ssh_port = 2222;
+    int guest_ssh_port = 22;
     bool hugepages = false;
     bool audio = false;
     bool io_uring = false;

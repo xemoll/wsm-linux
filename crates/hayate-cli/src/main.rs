@@ -22,7 +22,7 @@ mod util;
 mod vm;
 
 use anyhow::{anyhow, bail, Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use hayate_proto::config::Config;
 use hayate_proto::{paths, VERSION};
 use std::path::PathBuf;
@@ -73,7 +73,7 @@ enum Cmd {
         #[arg(long)]
         diff: Option<PathBuf>,
     },
-    /// Boot a VM in the foreground (Ctrl-C stops it cleanly)
+    #[command(about = "Boot a VM in the foreground (Ctrl-C terminates QEMU, not the guest OS)")]
     Up {
         name: String,
         #[command(flatten)]
@@ -82,9 +82,15 @@ enum Cmd {
         #[arg(long)]
         detach: bool,
     },
-    /// Start a prepared VM in the background through hayated
+    #[command(about = "Start a saved VM in the background (uses hayated if available)")]
     Start { name: String },
-    /// Stop a running VM
+    #[command(about = "Pause guest execution without releasing its RAM")]
+    Pause { name: String },
+    #[command(about = "Continue a paused guest")]
+    Resume { name: String },
+    #[command(about = "Ask the guest OS to shut down via ACPI without forcing QEMU to exit")]
+    Shutdown { name: String },
+    #[command(about = "Terminate QEMU; unsaved work may be lost. Prefer shutdown first")]
     Stop {
         name: String,
         /// Seconds to wait before forcing SIGKILL
@@ -151,11 +157,26 @@ enum Cmd {
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// List applications installed in the guest
-    Apps { name: String },
+    #[command(about = "List guest apps and system utilities, optionally matching a name")]
+    Apps {
+        name: String,
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(
+            long,
+            help = "Only list applications in /Applications and ~/Applications"
+        )]
+        user_only: bool,
+    },
     /// Open an application in the guest (macOS `open -a`)
     Open {
         name: String,
+        #[arg(long, help = "Start or resume the saved VM, then wait for SSH")]
+        start: bool,
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=1800), requires = "start", help = "Maximum seconds to wait for Remote Login after starting the VM")]
+        wait: u64,
+        #[arg(long, help = "Open the VNC desktop (incompatible with --json)")]
+        view: bool,
         #[arg(required = true, num_args = 1..)]
         app: Vec<String>,
     },
@@ -221,21 +242,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: DesktopCmd,
     },
-    /// Open a running VM's VNC display in an installed viewer (vncviewer/wlvncc/remmina)
+    #[command(about = "Open the VM's VNC display in an installed viewer")]
     View {
         name: String,
-        /// Target monitor name on Hyprland (e.g. DP-1) to avoid stealing focus from your primary screen
-        #[arg(long)]
-        monitor: Option<String>,
-        /// Target Hyprland workspace (opened silently when combined with --monitor)
-        #[arg(long)]
-        workspace: Option<String>,
-        /// Viewer window & requested VNC desktop size (e.g. 1920x1080)
-        #[arg(long, default_value = "1920x1080")]
-        size: String,
-        /// Start the viewer in fullscreen mode
-        #[arg(long)]
-        fullscreen: bool,
+        #[arg(long, help = "Start or resume the VM using its saved plan")]
+        start: bool,
+        #[command(flatten)]
+        viewer: ViewerCli,
     },
     /// Deep host & live VM bottleneck diagnostics (CPU/SMT/hugepages/VPN)
     Diag {
@@ -295,9 +308,30 @@ enum Cmd {
     },
 }
 
+const DEFAULT_VIEW_SIZE: &str = "1920x1080";
+
+#[derive(Args, Debug)]
+struct ViewerCli {
+    #[arg(
+        long,
+        help = "Target Hyprland monitor (e.g. DP-1) without stealing focus"
+    )]
+    monitor: Option<String>,
+    #[arg(
+        long,
+        requires = "monitor",
+        help = "Open silently on this Hyprland workspace"
+    )]
+    workspace: Option<String>,
+    #[arg(long, default_value = DEFAULT_VIEW_SIZE, help = "Viewer window and requested VNC desktop size")]
+    size: String,
+    #[arg(long, help = "Start the viewer in fullscreen mode")]
+    fullscreen: bool,
+}
+
 #[derive(Subcommand, Debug)]
 enum InstallCmd {
-    /// Measure real disk.qcow2 growth rate and ETA
+    #[command(about = "Estimate disk image growth, not actual installer progress")]
     Status {
         name: String,
         #[arg(long, default_value = "sonoma")]
@@ -337,6 +371,13 @@ enum TransferCmd {
     List {
         #[arg(long)]
         dir: Option<PathBuf>,
+    },
+    #[command(about = "Copy a file over SSH to the guest's Downloads folder without overwriting")]
+    Push {
+        name: String,
+        file: PathBuf,
+        #[arg(long, help = "Open the transferred .dmg, .pkg or .app.zip in macOS")]
+        open: bool,
     },
     /// Pull an installed .app from /Applications or ~/Applications inside a running macOS VM over SSH
     Pull {
@@ -413,6 +454,8 @@ enum DesktopCmd {
 #[derive(Subcommand, Debug)]
 enum QmpCmd {
     Status,
+    Pause,
+    Resume,
     Powerdown,
     Reset,
     Balloon {
@@ -436,8 +479,11 @@ enum QmpCmd {
         command: String,
     },
     Raw {
-        #[arg(long)]
-        json: String,
+        #[arg(
+            value_name = "JSON",
+            help = r#"QMP request, for example '{"execute":"query-vnc"}'"#
+        )]
+        request: String,
     },
 }
 
@@ -613,13 +659,26 @@ pub struct Ctx {
 }
 
 fn main() {
-    // Rust ignores SIGPIPE by default, which turns `hayate ... | head` into a
-    // panic on the first write to a closed stdout. Restore the Unix default so
-    // pipelines terminate quietly like other CLI tools.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
     let cli = Cli::parse();
+    if cli.json && matches!(cli.cmd, Cmd::Open { view: true, .. }) {
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "'open --view' cannot be used with '--json'",
+            )
+            .exit();
+    }
+    if !matches!(
+        cli.cmd,
+        Cmd::Clipboard {
+            action: ClipboardAction::Set | ClipboardAction::Push | ClipboardAction::Pull,
+            ..
+        } | Cmd::Setup { .. }
+    ) {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     if let Some(d) = &cli.data_dir {
         std::env::set_var("HAYATE_DATA_DIR", d);
     }
@@ -635,8 +694,39 @@ fn main() {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             eprintln!("error: {e:#}");
+            if matches!(cli.cmd, Cmd::Open { view: true, .. }) {
+                let reason = e.to_string();
+                let _ = std::process::Command::new("notify-send")
+                    .args([
+                        "--",
+                        "wsm-linux",
+                        reason.lines().next().unwrap_or("Cannot open application"),
+                    ])
+                    .env_remove("WSM_OSK")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
             std::process::exit(1);
         }
+    }
+}
+
+#[test]
+fn raw_qmp_payload_is_independent_of_json_output() {
+    let payload = r#"{"execute":"query-vnc"}"#;
+    for args in [
+        vec!["qmp", "demo", "raw", "--json", payload],
+        vec!["--json", "qmp", "demo", "raw", payload],
+        vec!["qmp", "demo", "raw", payload],
+    ] {
+        let cli =
+            Cli::try_parse_from(std::iter::once("wsm-linux").chain(args.iter().copied())).unwrap();
+        assert_eq!(cli.json, args.contains(&"--json"));
+        assert!(
+            matches!(cli.cmd, Cmd::Qmp { cmd: QmpCmd::Raw { request }, .. } if request == payload)
+        );
     }
 }
 
@@ -660,6 +750,9 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<i32> {
             vm::cmd_up(ctx, name, opts, &cfg, *detach)
         }
         Cmd::Start { name } => vm::cmd_start(ctx, name),
+        Cmd::Pause { name } => memcmd::cmd_qmp(ctx, name, 3000, &QmpCmd::Pause),
+        Cmd::Resume { name } => memcmd::cmd_qmp(ctx, name, 3000, &QmpCmd::Resume),
+        Cmd::Shutdown { name } => memcmd::cmd_qmp(ctx, name, 3000, &QmpCmd::Powerdown),
         Cmd::Stop { name, timeout } => vm::cmd_stop(ctx, name, *timeout),
         Cmd::Status { name, qmp } => vm::cmd_status(ctx, name.as_deref(), *qmp),
         Cmd::List => vm::cmd_list(ctx),
@@ -696,13 +789,23 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<i32> {
             let cfg = load_config(ctx)?;
             sshcmd::cmd_ssh(ctx, &cfg, name, command)
         }
-        Cmd::Apps { name } => {
+        Cmd::Apps {
+            name,
+            search,
+            user_only,
+        } => {
             let cfg = load_config(ctx)?;
-            sshcmd::cmd_apps(ctx, &cfg, name)
+            sshcmd::cmd_apps(ctx, &cfg, name, *user_only, search.as_deref())
         }
-        Cmd::Open { name, app } => {
+        Cmd::Open {
+            name,
+            app,
+            start,
+            wait,
+            view,
+        } => {
             let cfg = load_config(ctx)?;
-            sshcmd::cmd_open(ctx, &cfg, name, app)
+            sshcmd::cmd_open(ctx, &cfg, name, app, start.then_some(*wait), *view)
         }
         Cmd::Clipboard { name, action, text } => {
             let cfg = load_config(ctx)?;
@@ -725,18 +828,9 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<i32> {
         }
         Cmd::View {
             name,
-            monitor,
-            workspace,
-            size,
-            fullscreen,
-        } => memcmd::cmd_view(
-            ctx,
-            name,
-            monitor.as_deref(),
-            workspace.as_deref(),
-            size,
-            *fullscreen,
-        ),
+            start,
+            viewer,
+        } => memcmd::cmd_view(ctx, name, *start, Some(viewer)),
         Cmd::Diag { vm } => diagnostics::cmd_diag(ctx, vm.as_deref()),
         Cmd::Autotune {
             name,

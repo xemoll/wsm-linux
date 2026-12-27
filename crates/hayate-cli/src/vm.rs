@@ -4,15 +4,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use hayate_proto::config::Config;
 use hayate_proto::engine::{self, PlanOptions, RunOptions};
 use hayate_proto::paths;
-use hayate_proto::plan_report::{hints, PlanFeatures};
-use hayate_proto::state::{self, VmMetrics, VmState};
+use hayate_proto::plan_report::{guest_ssh_port, hints, PlanFeatures};
+use hayate_proto::state;
 use hayate_proto::{rpc, validate_vm_name};
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::process::CommandExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use super::{util, Ctx, DiskCmd, PlanCli};
 
@@ -53,9 +53,9 @@ pub fn resolve_plan(name: &str, cli: &PlanCli, cfg: &Config, for_run: bool) -> R
         .opencore
         .clone()
         .unwrap_or_else(|| hayate_setup::opencore_asset_path(&assets));
-    if !opencore.is_file() {
+    if hayate_setup::assets::asset_size(&opencore) < hayate_setup::assets::OPENCORE_MIN_BYTES {
         bail!(
-            "OpenCore image not found: {}\n  run `wsm-linux setup opencore` (or pass --opencore PATH)",
+            "OpenCore image missing or too small: {}\n  run `wsm-linux setup opencore` (or pass --opencore PATH)",
             opencore.display()
         );
     }
@@ -72,11 +72,11 @@ pub fn resolve_plan(name: &str, cli: &PlanCli, cfg: &Config, for_run: bool) -> R
             ),
         },
     };
-    if !ovmf_code.is_file() {
-        bail!("OVMF code file not found: {}", ovmf_code.display());
+    if hayate_setup::assets::asset_size(&ovmf_code) < hayate_setup::assets::OVMF_CODE_MIN_BYTES {
+        bail!("OVMF code missing or too small: {}", ovmf_code.display());
     }
-    if !seed_vars.is_file() {
-        bail!("OVMF vars file not found: {}", seed_vars.display());
+    if hayate_setup::assets::asset_size(&seed_vars) < hayate_setup::assets::OVMF_VARS_MIN_BYTES {
+        bail!("OVMF vars missing or too small: {}", seed_vars.display());
     }
 
     let install = cli.install || cli.base_system.is_some();
@@ -85,9 +85,9 @@ pub fn resolve_plan(name: &str, cli: &PlanCli, cfg: &Config, for_run: bool) -> R
             .base_system
             .clone()
             .unwrap_or_else(|| hayate_setup::recovery_dir(&assets).join("BaseSystem.img"));
-        if !b.is_file() {
+        if hayate_setup::assets::asset_size(&b) == 0 {
             bail!(
-                "installation media not found: {}\n  run `wsm-linux setup recovery --product sonoma` (or pass --base-system FILE)",
+                "installation media missing or empty: {}\n  run `wsm-linux setup recovery --product sonoma` (or pass --base-system FILE)",
                 b.display()
             );
         }
@@ -151,12 +151,20 @@ pub fn resolve_plan(name: &str, cli: &PlanCli, cfg: &Config, for_run: bool) -> R
         },
         install,
         vm_dir,
-        disk,
-        opencore,
-        ovmf_code,
-        ovmf_vars,
-        base_system,
-        qemu_bin,
+        disk: std::path::absolute(disk)?,
+        opencore: std::path::absolute(opencore)?,
+        ovmf_code: std::path::absolute(ovmf_code)?,
+        ovmf_vars: std::path::absolute(ovmf_vars)?,
+        base_system: base_system.map(std::path::absolute).transpose()?,
+        qemu_bin: qemu_bin
+            .map(|bin| {
+                if bin.contains('/') {
+                    std::path::absolute(&bin).map(|path| path.to_string_lossy().into_owned())
+                } else {
+                    Ok(bin)
+                }
+            })
+            .transpose()?,
         gpu: Some(cli.gpu.clone().unwrap_or_else(|| cfg.gpu.clone())),
         resolution: Some(
             cli.resolution
@@ -165,6 +173,7 @@ pub fn resolve_plan(name: &str, cli: &PlanCli, cfg: &Config, for_run: bool) -> R
         ),
         vnc: Some(cli.vnc.clone().unwrap_or_else(|| cfg.vnc.clone())),
         ssh_port: Some(cli.ssh_port.unwrap_or(cfg.ssh_port)),
+        guest_ssh_port: Some(cfg.ssh.port),
         audio,
         audio_backend: Some(
             cli.audio_backend
@@ -204,13 +213,7 @@ pub(crate) fn write_atomic(path: &Path, data: &str) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("cannot create {}", parent.display()))?;
     }
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("out")
-    ));
-    fs::write(&tmp, data).with_context(|| format!("cannot write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))?;
-    Ok(())
+    util::publish_file(path, true, |tmp| Ok(fs::write(tmp, data)?))
 }
 
 fn print_plan_human(v: &Value) {
@@ -248,9 +251,10 @@ fn print_plan_human(v: &Value) {
         }
     );
     println!(
-        "  ssh             {}:{} -> guest :22",
+        "  ssh             {}:{} -> guest :{}",
         vstr(v, "hostfwd_bind"),
-        vint(v, "ssh_port")
+        vint(v, "ssh_port"),
+        guest_ssh_port(v)
     );
     println!("  qmp             {}", vstr(v, "qmp"));
     println!("  affinity        {}", {
@@ -346,61 +350,11 @@ pub fn cmd_plan(ctx: &Ctx, name: &str, cli: &PlanCli, cfg: &Config, explain: boo
     })
 }
 
-fn spawn_runner(
-    plan_file: &Path,
-    state_file: &Path,
-    events_file: &Path,
-    runner_log: &Path,
-) -> Result<std::process::Child> {
-    let engine = paths::engine_bin().ok_or_else(|| {
-        anyhow!("hayate-engine binary not found (set HAYATE_ENGINE or install it into PATH)")
-    })?;
-    let log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(runner_log)
-        .with_context(|| format!("cannot open {}", runner_log.display()))?;
-    let log2 = log.try_clone()?;
-    let mut cmd = Command::new(&engine);
-    cmd.arg("run")
-        .arg("--plan")
-        .arg(plan_file)
-        .arg("--state")
-        .arg(state_file)
-        .arg("--events")
-        .arg(events_file)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log2));
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    cmd.spawn()
-        .with_context(|| format!("cannot spawn {}", engine.display()))
-}
-
-fn state_running(st: Option<&VmState>) -> bool {
-    match st {
-        Some(s) => {
-            (s.engine_pid > 0 && state::pid_alive(s.engine_pid))
-                || (s.qemu_pid > 0 && state::pid_alive(s.qemu_pid))
-        }
-        None => false,
-    }
-}
-
 pub fn cmd_up(ctx: &Ctx, name: &str, cli: &PlanCli, cfg: &Config, detach: bool) -> Result<i32> {
     ensure_name(name)?;
-    let previous = state::read_state(&paths::vm_dir(name)).map_err(|err| anyhow!(err))?;
-    if previous.as_ref().is_some_and(|state| {
-        matches!(state.status.as_str(), "running" | "starting" | "stopping")
-            && state_running(Some(state))
-    }) {
-        bail!("VM '{name}' is already starting or running");
-    }
+    let vm_dir = paths::vm_dir(name);
+    fs::create_dir_all(&vm_dir).with_context(|| format!("cannot create {}", vm_dir.display()))?;
+    let lock = state::lock_stopped(&vm_dir).map_err(anyhow::Error::msg)?;
     let opts = resolve_plan(name, cli, cfg, true)?;
     let plan = engine::plan(&opts)?;
     let errors = engine::plan_errors(&plan);
@@ -414,79 +368,32 @@ pub fn cmd_up(ctx: &Ctx, name: &str, cli: &PlanCli, cfg: &Config, detach: bool) 
         eprintln!("warning: {w}");
     }
 
-    let vm_dir = paths::vm_dir(name);
-    fs::create_dir_all(&vm_dir).with_context(|| format!("cannot create {}", vm_dir.display()))?;
     let plan_file = paths::plan_path(name);
     write_atomic(&plan_file, &serde_json::to_string_pretty(&plan)?)?;
     let state_file = paths::state_path(name);
     let events_file = paths::events_path(name);
 
     if detach {
-        let runner_log = vm_dir.join("runner.log");
-        let mut child = spawn_runner(&plan_file, &state_file, &events_file, &runner_log)?;
-        let started = Instant::now();
-        let mut st: Option<VmState> = None;
-        let mut exited: Option<std::process::ExitStatus> = None;
-        while started.elapsed() < Duration::from_secs(6) {
-            st = state::read_state(&vm_dir).map_err(|e| anyhow!(e))?;
-            if st
-                .as_ref()
-                .is_some_and(|s| state::launch_ready(s, child.id()))
-            {
-                break;
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                exited = Some(status);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if let Some(s) = st.filter(|s| state::launch_ready(s, child.id())) {
-            if ctx.json {
-                util::print_json(&json!({
-                    "name": name,
-                    "profile": s.profile,
-                    "status": "running",
-                    "engine_pid": s.engine_pid,
-                    "qemu_pid": s.qemu_pid,
-                    "log": plan_file.parent().map(|p| p.join("qemu.log")),
-                    "ssh_port": s.ssh_port,
-                }))?;
-            } else {
-                println!(
-                    "wsm-linux: started '{}' (engine pid {}, qemu pid {}, ssh 127.0.0.1:{})",
-                    name, s.engine_pid, s.qemu_pid, s.ssh_port
-                );
-                println!(
-                    "  logs: wsm-linux logs {name} --kind qemu   |   stop: wsm-linux stop {name}"
-                );
-            }
-            return Ok(0);
-        }
-        if exited.is_none() {
-            send_signal(i64::from(child.id()), libc::SIGTERM);
-            let _ = child.wait();
-        }
-        let mut tail = util::tail_lines(&runner_log, 20).unwrap_or_default();
-        tail.push(format!(
-            "QEMU log: {}",
-            paths::qemu_log_path(name).display()
-        ));
-        let detail = if let Some(status) = exited {
-            format!("runner exited with {status}")
+        let s = engine::start_detached(&vm_dir, lock).map_err(anyhow::Error::msg)?;
+        if ctx.json {
+            util::print_json(&json!({
+                "name": name,
+                "profile": s.profile,
+                "status": "running",
+                "engine_pid": s.engine_pid,
+                "qemu_pid": s.qemu_pid,
+                "log": plan_file.parent().map(|p| p.join("qemu.log")),
+                "ssh_port": s.ssh_port,
+            }))?;
         } else {
-            "runner did not report a running QEMU in time".to_string()
-        };
-        bail!(
-            "failed to start '{name}': {detail}{}",
-            if tail.is_empty() {
-                String::new()
-            } else {
-                format!("\n--- runner.log ---\n{}", tail.join("\n"))
-            }
-        );
+            println!(
+                "wsm-linux: started '{}' (engine pid {}, qemu pid {}, ssh 127.0.0.1:{})",
+                name, s.engine_pid, s.qemu_pid, s.ssh_port
+            );
+            println!("  logs: wsm-linux logs {name} --kind qemu   |   stop: wsm-linux stop {name}");
+        }
+        return Ok(0);
     }
-
     if !ctx.json {
         eprintln!(
             "hayate: booting '{}' (profile {}, {} MiB, ssh 127.0.0.1:{}) — Ctrl-C stops the VM",
@@ -504,7 +411,7 @@ pub fn cmd_up(ctx: &Ctx, name: &str, cli: &PlanCli, cfg: &Config, detach: bool) 
         qemu_log: None,
         output_log: None,
     };
-    let status = engine::run_engine_foreground(&run)?;
+    let status = engine::run_engine_foreground(&run, lock)?;
     if ctx.json {
         let fin = state::read_state(&vm_dir).map_err(|e| anyhow!(e))?;
         util::print_json(&json!({ "name": name, "exit": status.code(), "state": fin }))?;
@@ -516,116 +423,66 @@ pub fn cmd_up(ctx: &Ctx, name: &str, cli: &PlanCli, cfg: &Config, detach: bool) 
     Ok(status.code().unwrap_or(1))
 }
 
-pub fn cmd_start(ctx: &Ctx, name: &str) -> Result<i32> {
+pub fn ensure_started(name: &str) -> Result<()> {
     ensure_name(name)?;
-    let socket = paths::daemon_socket();
-    match rpc::call(&socket, "start", json!({ "name": name })) {
-        Ok(v) => {
-            if ctx.json {
-                util::print_json(&v)?;
-            } else {
-                println!(
-                    "hayate: started '{}' via hayated (engine pid {}, qemu pid {})",
-                    name,
-                    v.get("engine_pid").and_then(Value::as_i64).unwrap_or(0),
-                    v.get("qemu_pid").and_then(Value::as_i64).unwrap_or(0)
-                );
-            }
-            Ok(0)
+    let dir = paths::vm_dir(name);
+    let current = state::read_state(&dir).map_err(anyhow::Error::msg)?;
+    if current.is_some_and(|guest| guest.qemu_alive(&dir)) {
+        engine::qmp(&dir.join("qmp.sock"), "resume", Some(3000))?;
+    } else {
+        start_saved(name)?;
+    }
+    Ok(())
+}
+
+fn start_saved(name: &str) -> Result<Value> {
+    ensure_name(name)?;
+    let dir = paths::vm_dir(name);
+    match rpc::call(
+        &paths::daemon_socket(),
+        "start",
+        json!({ "name": name, "vm_dir": dir }),
+    ) {
+        Ok(value) => Ok(value),
+        Err(rpc::RpcError::NotRunning) => {
+            let vm = engine::start_saved(&dir).map_err(anyhow::Error::msg)?;
+            Ok(
+                json!({"name": name, "started": true, "engine_pid": vm.engine_pid,
+                "qemu_pid": vm.qemu_pid, "ssh_port": vm.ssh_port, "status": vm.status}),
+            )
         }
-        Err(rpc::RpcError::NotRunning) => bail!(
-            "hayated is not running — start it with `hayated` or run `wsm-linux up {name}` in the foreground"
-        ),
-        Err(e) => Err(anyhow!("{e}")),
+        Err(err) => Err(err.into()),
     }
 }
 
-fn send_signal(pid: i64, sig: i32) {
-    if pid > 0 {
-        unsafe {
-            libc::kill(pid as libc::pid_t, sig);
-        }
+pub fn cmd_start(ctx: &Ctx, name: &str) -> Result<i32> {
+    let result = start_saved(name)?;
+    if ctx.json {
+        util::print_json(&result)?;
+    } else {
+        println!(
+            "wsm-linux: started '{name}' (engine pid {}, qemu pid {})",
+            result["engine_pid"], result["qemu_pid"]
+        );
     }
+    Ok(0)
 }
 
 pub fn cmd_stop(ctx: &Ctx, name: &str, timeout_s: u64) -> Result<i32> {
     ensure_name(name)?;
-    let vm_dir = paths::vm_dir(name);
-    let st = state::read_state(&vm_dir).map_err(|e| anyhow!(e))?;
-    let Some(st) = st else {
-        bail!("no VM state for '{name}' in {}", vm_dir.display());
-    };
-    let engine_alive = st.engine_pid > 0 && state::pid_alive(st.engine_pid);
-    let qemu_alive = st.qemu_pid > 0 && state::pid_alive(st.qemu_pid);
-
-    if !engine_alive && !qemu_alive {
-        if ctx.json {
-            util::print_json(
-                &json!({ "name": name, "stopped": true, "already_stopped": true, "forced": false, "waited_ms": 0 }),
-            )?;
-        } else {
-            println!("hayate: '{name}' is not running");
-        }
-        return Ok(0);
-    }
-
-    let began = Instant::now();
-    let mut forced = false;
-    if engine_alive {
-        send_signal(st.engine_pid, libc::SIGTERM);
-    }
-    if qemu_alive {
-        send_signal(st.qemu_pid, libc::SIGTERM);
-    }
-    let deadline = Duration::from_secs(timeout_s.max(1));
-    loop {
-        let ea = st.engine_pid > 0 && state::pid_alive(st.engine_pid);
-        let qa = st.qemu_pid > 0 && state::pid_alive(st.qemu_pid);
-        if !ea && !qa {
-            break;
-        }
-        if began.elapsed() >= deadline {
-            forced = true;
-            if ea {
-                send_signal(st.engine_pid, libc::SIGKILL);
-            }
-            if qa {
-                send_signal(st.qemu_pid, libc::SIGKILL);
-            }
-            let kill_deadline = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < kill_deadline {
-                let ea = st.engine_pid > 0 && state::pid_alive(st.engine_pid);
-                let qa = st.qemu_pid > 0 && state::pid_alive(st.qemu_pid);
-                if !ea && !qa {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let ea = st.engine_pid > 0 && state::pid_alive(st.engine_pid);
-    let qa = st.qemu_pid > 0 && state::pid_alive(st.qemu_pid);
-    let waited_ms = began.elapsed().as_millis() as u64;
-    if ea || qa {
-        bail!(
-            "'{name}' is still alive after {} ms (engine_alive={ea}, qemu_alive={qa})",
-            waited_ms
-        );
-    }
+    let (already_stopped, forced, waited_ms) =
+        state::stop(&paths::vm_dir(name), Duration::from_secs(timeout_s.max(1)))
+            .map_err(anyhow::Error::msg)?;
     if ctx.json {
-        util::print_json(&json!({
-            "name": name,
-            "stopped": true,
-            "already_stopped": false,
-            "forced": forced,
-            "waited_ms": waited_ms,
-        }))?;
+        util::print_json(
+            &json!({"name": name, "stopped": true, "already_stopped": already_stopped, "forced": forced, "waited_ms": waited_ms}),
+        )?;
+    } else if already_stopped {
+        println!("wsm-linux: '{name}' is not running");
     } else if forced {
-        println!("hayate: '{name}' stopped after SIGKILL ({} ms)", waited_ms);
+        println!("wsm-linux: '{name}' stopped after SIGKILL ({waited_ms} ms)");
     } else {
-        println!("hayate: '{name}' stopped cleanly ({} ms)", waited_ms);
+        println!("wsm-linux: '{name}' stopped ({waited_ms} ms)");
     }
     Ok(0)
 }
@@ -636,28 +493,25 @@ pub fn cmd_status(ctx: &Ctx, name: Option<&str>, qmp: bool) -> Result<i32> {
     };
     ensure_name(name)?;
     let vm_dir = paths::vm_dir(name);
-    let Some(sum) = state::summarize_vm(&vm_dir) else {
+    let Some(mut sum) = state::summarize_vm(&vm_dir) else {
         bail!(
             "VM '{name}' not found (no state or plan in {})",
             vm_dir.display()
         );
     };
-    let metrics: Option<VmMetrics> = if sum.qemu_pid > 0 && state::pid_alive(sum.qemu_pid) {
-        state::vm_metrics(sum.qemu_pid)
-    } else {
-        None
-    };
+    let metrics = sum.metrics(&vm_dir);
     let mut qmp_val: Option<Value> = None;
     let mut qmp_err: Option<String> = None;
     if qmp {
-        let sock = if !sum.qmp.is_empty() {
-            PathBuf::from(&sum.qmp)
-        } else {
-            paths::qmp_socket_path(name)
-        };
+        let sock = paths::qmp_socket_path(name);
         if sum.alive && sock.exists() {
             match engine::qmp(&sock, "status", Some(3000)) {
-                Ok(v) => qmp_val = Some(v),
+                Ok(v) => {
+                    if let Some(status) = v["status"]["status"].as_str() {
+                        sum.status = status.to_owned();
+                    }
+                    qmp_val = Some(v);
+                }
                 Err(e) => qmp_err = Some(format!("{e}")),
             }
         } else {
@@ -827,8 +681,8 @@ fn normalize_size(input: &str, allow_plus: bool) -> Result<String> {
         bail!("size must not be empty");
     }
     let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        bail!("invalid size '{input}': must start with a number (for example 64G)");
+    if digits.parse::<u64>().unwrap_or_default() == 0 {
+        bail!("invalid size '{input}': must start with a positive number (for example 64G)");
     }
     let suffix: String = s[digits.len()..]
         .chars()
@@ -861,10 +715,11 @@ fn qemu_img() -> Result<PathBuf> {
     })
 }
 
-fn run_qemu_img(args: &[&str]) -> Result<std::process::Output> {
+pub(crate) fn run_qemu_img(args: &[&str]) -> Result<std::process::Output> {
     let bin = qemu_img()?;
     let out = Command::new(&bin)
         .args(args)
+        .env_remove("WSM_OSK")
         .output()
         .with_context(|| format!("cannot run {}", bin.display()))?;
     if !out.status.success() {
@@ -877,6 +732,54 @@ fn run_qemu_img(args: &[&str]) -> Result<std::process::Output> {
     Ok(out)
 }
 
+pub(crate) fn disk_path(dir: &Path) -> Result<PathBuf> {
+    let path = dir.join("plan.json");
+    if !path.try_exists()? {
+        return Ok(dir.join("disk.qcow2"));
+    }
+    let plan = super::plan_audit::load_plan(&path)?;
+    let argv = plan["argv"]
+        .as_array()
+        .context("missing argv in plan.json")?;
+    let mut drives = argv
+        .windows(2)
+        .filter(|pair| pair[0] == "-drive")
+        .filter_map(|pair| pair[1].as_str())
+        .filter(|drive| drive.split(',').any(|field| field == "id=MacHDD"));
+    let drive = drives.next().context("no MacHDD drive in plan.json")?;
+    let mut files = drive
+        .split(',')
+        .filter_map(|field| field.strip_prefix("file="));
+    let file = files.next().context("missing MacHDD file in plan.json")?;
+    if file.is_empty() || drives.next().is_some() || files.next().is_some() {
+        bail!("ambiguous MacHDD drive in plan.json");
+    }
+    Ok(dir.join(file))
+}
+
+fn managed_disk(dir: &Path) -> Result<PathBuf> {
+    let disk = disk_path(dir)?;
+    if disk != dir.join("disk.qcow2") {
+        bail!("saved plan uses a custom disk ({}); disk and snapshot commands only manage this VM's disk.qcow2", disk.display());
+    }
+    Ok(disk)
+}
+
+pub(crate) fn existing_disk(dir: &Path) -> Result<PathBuf> {
+    let disk = managed_disk(dir)?;
+    if !disk.is_file() || disk.is_symlink() {
+        bail!("disk not found or not a regular file: {}", disk.display());
+    }
+    Ok(disk)
+}
+
+pub(crate) fn stopped_disk(name: &str) -> Result<(PathBuf, fs::File)> {
+    ensure_name(name)?;
+    let dir = paths::vm_dir(name);
+    let lock = state::lock_stopped(&dir).map_err(anyhow::Error::msg)?;
+    Ok((existing_disk(&dir)?, lock))
+}
+
 pub fn cmd_disk(ctx: &Ctx, cmd: &DiskCmd) -> Result<i32> {
     match cmd {
         DiskCmd::Create { name, size, force } => {
@@ -885,27 +788,31 @@ pub fn cmd_disk(ctx: &Ctx, cmd: &DiskCmd) -> Result<i32> {
             let vm_dir = paths::vm_dir(name);
             fs::create_dir_all(&vm_dir)
                 .with_context(|| format!("cannot create {}", vm_dir.display()))?;
-            let disk = vm_dir.join("disk.qcow2");
-            if disk.exists() {
-                if *force {
-                    fs::remove_file(&disk)
-                        .with_context(|| format!("cannot remove {}", disk.display()))?;
-                } else {
-                    bail!(
-                        "disk already exists: {} (pass --force to recreate it)",
-                        disk.display()
-                    );
-                }
+            let _lock = state::lock_stopped(&vm_dir).map_err(anyhow::Error::msg)?;
+            let disk = managed_disk(&vm_dir)?;
+            if disk.is_symlink() || (disk.exists() && !disk.is_file()) {
+                bail!("refusing to replace non-regular disk: {}", disk.display());
             }
-            let out = run_qemu_img(&[
-                "create",
-                "-f",
-                "qcow2",
-                "-o",
-                "preallocation=off,lazy_refcounts=on,cluster_size=65536",
-                disk.to_str().unwrap_or(""),
-                &size,
-            ])?;
+            if disk.exists() && !*force {
+                bail!(
+                    "disk already exists: {} (pass --force to recreate it)",
+                    disk.display()
+                );
+            }
+            util::publish_file(&disk, *force, |tmp| {
+                let path = tmp.to_str().context("disk path is not UTF-8")?;
+                run_qemu_img(&[
+                    "create",
+                    "-f",
+                    "qcow2",
+                    "-o",
+                    "preallocation=off,lazy_refcounts=on,cluster_size=65536",
+                    path,
+                    &size,
+                ])?;
+                run_qemu_img(&["check", "-f", "qcow2", path])?;
+                Ok(())
+            })?;
             if ctx.json {
                 util::print_json(&json!({
                     "name": name,
@@ -915,7 +822,6 @@ pub fn cmd_disk(ctx: &Ctx, cmd: &DiskCmd) -> Result<i32> {
                     "created": true
                 }))?;
             } else {
-                print!("{}", String::from_utf8_lossy(&out.stdout));
                 println!("created {} ({size}, sparse qcow2)", disk.display());
                 println!("next: wsm-linux setup opencore && wsm-linux setup recovery && wsm-linux up {name} --install");
             }
@@ -923,17 +829,7 @@ pub fn cmd_disk(ctx: &Ctx, cmd: &DiskCmd) -> Result<i32> {
         }
         DiskCmd::Resize { name, size } => {
             ensure_name(name)?;
-            let disk = paths::vm_dir(name).join("disk.qcow2");
-            if !disk.is_file() {
-                bail!("disk not found: {}", disk.display());
-            }
-            if let Some(st) = state::read_state(&paths::vm_dir(name)).map_err(|e| anyhow!(e))? {
-                if state_running(Some(&st)) {
-                    bail!(
-                        "'{name}' is running — stop it with `wsm-linux stop {name}` before resizing"
-                    );
-                }
-            }
+            let (disk, _lock) = stopped_disk(name)?;
             let size = normalize_size(size, true)?;
             let out = run_qemu_img(&["resize", disk.to_str().unwrap_or(""), &size])?;
             if ctx.json {
@@ -948,10 +844,7 @@ pub fn cmd_disk(ctx: &Ctx, cmd: &DiskCmd) -> Result<i32> {
         }
         DiskCmd::Info { name } => {
             ensure_name(name)?;
-            let disk = paths::vm_dir(name).join("disk.qcow2");
-            if !disk.is_file() {
-                bail!("disk not found: {}", disk.display());
-            }
+            let disk = existing_disk(&paths::vm_dir(name))?;
             let out = run_qemu_img(&["info", "--output=json", disk.to_str().unwrap_or("")])?;
             let val: Value = serde_json::from_slice(&out.stdout)
                 .context("qemu-img info returned invalid JSON")?;
@@ -986,44 +879,27 @@ pub fn cmd_disk(ctx: &Ctx, cmd: &DiskCmd) -> Result<i32> {
             if comp != "zstd" && comp != "zlib" {
                 bail!("unsupported compression '{compression}' (expected zstd or zlib)");
             }
-            let vm_dir = paths::vm_dir(name);
-            let disk = vm_dir.join("disk.qcow2");
-            if !disk.is_file() {
-                bail!("disk not found: {}", disk.display());
+            let (disk, _lock) = stopped_disk(name)?;
+            let source = disk.to_str().context("disk path is not UTF-8")?;
+            let info = run_qemu_img(&["info", "--output=json", source])?;
+            let metadata: Value = serde_json::from_slice(&info.stdout)?;
+            if metadata["format"] != "qcow2"
+                || metadata["encrypted"] == true
+                || metadata["snapshots"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            {
+                bail!("compaction requires an unencrypted qcow2 disk without internal snapshots; conversion would discard them");
             }
-            if let Some(st) = state::read_state(&vm_dir).map_err(|e| anyhow!(e))? {
-                if state_running(Some(&st)) {
-                    bail!(
-                        "'{name}' is running — stop it with `wsm-linux stop {name}` before compacting"
-                    );
-                }
-            }
-            let before = fs::metadata(&disk).map(|m| m.len()).unwrap_or(0);
-            let tmp = vm_dir.join("disk.qcow2.compact.tmp");
-            if tmp.exists() {
-                let _ = fs::remove_file(&tmp);
-            }
+            let before = fs::metadata(&disk)?.blocks() * 512;
             let opts = format!("compression_type={comp},lazy_refcounts=on,cluster_size=65536");
-            if let Err(e) = run_qemu_img(&[
-                "convert",
-                "-O",
-                "qcow2",
-                "-c",
-                "-o",
-                &opts,
-                disk.to_str().unwrap_or(""),
-                tmp.to_str().unwrap_or(""),
-            ]) {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-            if let Err(e) = run_qemu_img(&["check", tmp.to_str().unwrap_or("")]) {
-                let _ = fs::remove_file(&tmp);
-                return Err(e).context("compacted disk failed qemu-img check");
-            }
-            let after = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-            fs::rename(&tmp, &disk)
-                .with_context(|| format!("cannot replace {}", disk.display()))?;
+            let after = util::publish_file(&disk, true, |tmp| {
+                let target = tmp.to_str().context("disk path is not UTF-8")?;
+                run_qemu_img(&["convert", "-O", "qcow2", "-c", "-o", &opts, source, target])?;
+                run_qemu_img(&["check", "-f", "qcow2", target])
+                    .context("compacted disk failed qemu-img check")?;
+                Ok(fs::metadata(tmp)?.blocks() * 512)
+            })?;
             let saved = before.saturating_sub(after);
             let saved_pct = if before > 0 {
                 (saved as f64 / before as f64) * 100.0
@@ -1067,6 +943,7 @@ mod tests {
         assert_eq!(normalize_size("512M", false).unwrap(), "512M");
         assert_eq!(normalize_size("+10G", true).unwrap(), "+10G");
         assert_eq!(normalize_size("10g", true).unwrap(), "10G");
+        assert!(normalize_size("0G", false).is_err());
         assert!(normalize_size("G", false).is_err());
         assert!(normalize_size("+10G", false).is_err());
         assert!(normalize_size("10X", false).is_err());

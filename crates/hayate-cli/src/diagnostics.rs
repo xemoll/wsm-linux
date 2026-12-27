@@ -475,8 +475,8 @@ pub fn collect_diagnostics(vm_name: Option<&str>) -> Vec<DiagFinding> {
     if let Some(name) = vm_name {
         let vm_dir = paths::vm_dir(name);
         if let Ok(Some(st)) = state::read_state(&vm_dir) {
-            let pid = if st.qemu_pid > 0 { st.qemu_pid } else { st.pid };
-            if pid > 0 && state::pid_alive(pid) {
+            if st.qemu_alive(&vm_dir) {
+                let pid = st.qemu_pid;
                 let threads = scan_process_threads(pid as u32);
                 let sibs = read_smt_siblings();
                 let conflicts = detect_smt_contention(&threads, &sibs);

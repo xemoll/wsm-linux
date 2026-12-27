@@ -56,16 +56,11 @@ impl HealthReport {
 
         let (vm_status, vm_disk_bytes) = if let Some(name) = vm_name {
             let dir = paths::vm_dir(name);
-            let st = state::read_state(&dir).ok().flatten();
-            let status = st.map(|s| {
-                let alive = state::pid_alive(s.qemu_pid) || state::pid_alive(s.pid);
-                if alive {
-                    "running".to_string()
-                } else {
-                    s.status
-                }
-            });
-            let disk = fs::metadata(dir.join("disk.qcow2"))
+            let status = state::summarize_vm(&dir).map(|vm| vm.status);
+            let disk = super::vm::disk_path(&dir)
+                .ok()
+                .and_then(|path| fs::metadata(path).ok())
+                .filter(|meta| meta.is_file())
                 .map(|m| m.len())
                 .unwrap_or(0);
             (status, disk)
@@ -234,6 +229,9 @@ pub fn cmd_report(
     vm_name: Option<&str>,
     out_path: Option<&Path>,
 ) -> Result<i32> {
+    if let Some(name) = vm_name {
+        hayate_proto::validate_vm_name(name).map_err(anyhow::Error::msg)?;
+    }
     let report = HealthReport::build(cfg, vm_name);
     if ctx.json {
         let val = report.to_json();

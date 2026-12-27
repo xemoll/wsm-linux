@@ -24,20 +24,20 @@ wsm-linux разделён на «горячий» C++23 движок и Rust-в
 
 ## Почему два языка
 
-- **C++23 (`engine/`)** — всё, что выполняется на каждом запуске и в цикле супервизора: чтение `/proc`, построение плана и QEMU-argv, JSON-вывод, QMP-клиент, сканирование потоков QEMU и `sched_setaffinity`. Никакого рантайма и GC, один статический бинарь `hayate-engine` (~0.5 MB).
+- **C++23 (`engine/`)** — чтение `/proc`, построение плана и аргументов QEMU, JSON-вывод, QMP-клиент, сканирование потоков QEMU и `sched_setaffinity`. Движок собирается в отдельный исполняемый файл `hayate-engine`.
 - **Rust (`crates/`)** — всё, где важны безопасность работы с сетью, файлами и асинхронщиной: CLI, демон, WebDAV, SSH-хелперы, разбор чужих форматов (chunklist, DMG, FAT32). `serde`, `tokio`, `axum`, `ratatui`, `clap`.
 
 Контракт между ними — только процессы и JSON: Rust вызывает `hayate-engine <cmd>`, читает JSON из stdout и проверяет exit code. Ошибки плана движок возвращает в поле `errors[]` (exit 0), CLI превращает их в код 1.
 
 ## Поток запуска (`wsm-linux up <name>`)
 
-1. `hayate-cli/src/vm.rs::resolve_plan` собирает `PlanOptions` из флагов, `config.toml` и путей к ассетам; проверяет наличие диска, OpenCore, OVMF, при `--install` — `BaseSystem.img`. Для запуска (`for_run=true`) копирует `OVMF_VARS` в каталог VM (`hayate_setup::ensure_vars_copy`).
+1. CLI берёт эксклюзивную блокировку `vm-state.json.lock` и проверяет, что ВМ остановлена. Затем `hayate-cli/src/vm.rs::resolve_plan` собирает `PlanOptions` из флагов, `config.toml` и путей к файлам, проверяет диск, OpenCore, OVMF и при `--install` — `BaseSystem.img`. Для запуска подготавливает отдельную копию `OVMF_VARS` в каталоге ВМ.
 2. `hayate_proto::engine::plan(&opts)` вызывает `hayate-engine plan ... --json`.
-3. Движок (`planner.cpp`) выбирает профиль (`kaze`/`hayate`/`shizuku`), топологию vCPU, память (`memory-backend-file` + hugepages при достаточном пуле, иначе анонимную), `cache`/`aio`/`disk-bus`/CPU-модель, affinity-правило (`vcpu`/`split`/`none`), добавляет `-qmp unix:<vm_dir>/qmp.sock,server=on,wait=off`, `-serial file:<vm_dir>/serial.log`, SSH hostfwd, VNC, аудио, OSK. Возвращает JSON с `argv`, `errors`, `warnings`, `affinity`, `qmp`, `vnc` и т. д.
+3. Движок (`planner.cpp`) выбирает профиль (`kaze`/`hayate`/`shizuku`), топологию vCPU, память с учётом доступной ОЗУ и резерва хосту, параметры диска и CPU, режим привязки потоков (`vcpu`/`full`). В план входят `argv`, `errors`, `warnings`, `affinity`, путь к QMP-сокету, VNC и проброс `127.0.0.1:<ssh_port> → guest:<guest_ssh_port>`.
    `probe.cpp` кэширует версию QEMU между запусками (`cache.cpp`, fingerprint бинаря в `$XDG_CACHE_HOME/hayate/qemu-version.json`) и запускает `qemu --version` напрямую через `run_capture_line()` (fork/execvp, таймаут, без shell). Команда `hayate-engine snapshot` отдаёт `{host, latency}` за один `probe_host()`, а `hayate-proto::engine::snapshot()` использует её в `report`/`optimize` с откатом на отдельные `probe`+`latency` для старых движков.
 4. CLI атомарно пишет `vms/<name>/plan.json`.
-5. Режим foreground: `hayate-engine run --plan plan.json --state vm-state.json --events events.jsonl` наследует терминал. Ctrl-C/SIGTERM движок получает сам, пересылает QEMU, ждёт завершения и пишет финальный state.
-   Режим `--detach`: CLI запускает тот же `run` в новой сессии (`setsid`), stdout/stderr → `runner.log`, ждёт до 6 с появления живого PID в `vm-state.json` и печатает результат. Повторный запуск демоном (`wsm-linux start`) делает то же самое внутри `hayated`.
+5. CLI передаёт движку открытую блокировку через stdin (`run --locked-stdin`). Движок сверяет устройство и inode с файлом блокировки и удерживает её до выхода. QEMU получает `/dev/null` на stdin. В обычном режиме CLI ждёт завершения движка.
+   В режиме `--detach` движок создаёт отдельную сессию (`setsid`), stdout/stderr идут в `runner.log`. CLI ждёт до 6 секунд: статус должен быть `running`, PID движка — совпадать с запущенным процессом, а аргументы движка и QEMU — соответствовать ВМ. Это не проверка готовности macOS или SSH.
 
 ## Супервизор (`engine/src/runner.cpp`)
 
@@ -52,26 +52,26 @@ wsm-linux разделён на «горячий» C++23 движок и Rust-в
 | Крейт | Ответственность |
 |---|---|
 | `hayate-proto` | `Config` (toml, `load/validate/to_toml/template`), пути (`$XDG_*`, `HAYATE_*` env, поиск `hayate-engine`), `VmState`/`VmSummary`/`VmMetrics` (чтение `/proc/<pid>`), обёртки `engine::{probe,plan,bench,qmp,run_engine_foreground,...}`, клиент/сервер JSON-RPC (`rpc.rs`). |
-| `hayate-setup` | Порт `macrecovery`: сессия Apple, запрос образа, скачивание chunklist и DMG, проверка RSA-подписи chunklist встроенным публичным ключом Apple, побайтовая/по-чанковая верификация DMG; конвертация `dmg2img`; ассеты OpenCore/OVMF с закреплённого коммита OSX-KVM и проверкой размера; сборка `OpenCore.qcow2` из EFI-каталога (FAT32 через `fatfs`); `ensure_vars_copy`. |
+| `hayate-setup` | Recovery Apple: проверка подписи chunklist, докачка с границы проверенного блока, проверка DMG перед публикацией и конвертация `dmg2img`. Загрузка OpenCore/OVMF из фиксированной ревизии OSX-KVM с проверкой SHA-256, сборка `OpenCore.qcow2` из EFI-каталога, `ensure_vars_copy`. |
 | `hayate-share` | WebDAV: OPTIONS, PROPFIND (Depth 0/1, XML-ответ), GET/HEAD (потоково), PUT (потоково во временный файл + атомарный rename), MKCOL, DELETE, COPY/MOVE, LOCK/UNLOCK (in-memory, 3600 с); Basic-auth, read-only, защита от path traversal и выхода через symlink; axum 0.7, Tokio multi-thread. |
 | `hayate-input` | Клавиатурная подсистема: 34 вкомпилированные раскладки, X11 keysym, `QKeyCode`, разбор аккордов/последовательностей, планирование ввода текста, VNC-трансляция, билдеры QMP/HMP и справочник macOS-сокращений. Без runtime-зависимостей от QEMU. |
-| `hayate-cli` | `hayate`: разбор CLI (clap), диспетчер команд, `doctor`, `resolve_plan`, `plan --explain`, `plan-audit`, `up/start/stop/status/list/logs`, `disk`, `setup`, `tune`, `share`, SSH-хелперы, `keys`, `bench`, `config`. Интеграционные тесты запускают собранный бинарник в изолированной песочнице. |
+| `hayate-cli` | `wsm-linux` (совместимое имя `hayate`): CLI, диагностика, планирование, управление ВМ, дисками и снимками, SSH, приложения и ярлыки, файлы, ввод, настройка и тесты производительности. |
 | `hayated` | Фоновый супервизор: Unix-сокет 0600, newline-JSON RPC, методы `ping/status/list_vms/start/stop/metrics/logs/qmp`, graceful shutdown по SIGTERM/SIGINT, удаление сокета при выходе. |
-| `hayate-tui` | Библиотека `hayate_tui` + тонкий бинарник `hayate-tui`: шесть вкладок (VMs, Monitor, Events, Logs, Share, Help), оверлеи, палитра команд, поиск/фильтр/сортировка, история и графики, действия start/stop/kill/delete/clone/view/ssh. Редьюсеры и рендереры тестируются без терминала, включая интеграционные кадры через `TestBackend`. |
+| `hayate-tui` | Панель с вкладками VMs, Monitor, Events, Logs, Share, Help. Поддерживает фоновые действия с ВМ, паузу и продолжение через QMP, поиск приложений, запуск и экспорт ярлыков. Рендеринг проверяется через `TestBackend`. |
 
 ## Модель процессов
 
-- `wsm-linux up` (foreground): `hayate` → `hayate-engine plan` → `hayate-engine run` → `qemu-system-x86_64`.
-- `wsm-linux up --detach`: `hayate` (завершается) → `hayate-engine run` в своей сессии (`setsid`) → QEMU. Движок — родитель QEMU и переживает закрытие терминала.
-- `hayated`: демон не является родителем движков (`setsid`), только отслеживает их по `vm-state.json`; при остановке демона VM продолжают работать (`KillMode=process` в systemd-юните). `wsm-linux start`/`stop` идут через RPC; `wsm-linux stop` работает и без демона по PID из state.
+- `wsm-linux up` (foreground): `wsm-linux` → `hayate-engine plan` → `hayate-engine run` → `qemu-system-x86_64`.
+- `wsm-linux up --detach`: `wsm-linux` (завершается) → `hayate-engine run` в своей сессии (`setsid`) → QEMU. Движок — родитель QEMU и переживает закрытие терминала.
+- `wsm-linux start` запускает сохранённый план через `hayated` или локально, если нет подключения к демону. После неоднозначной ошибки RPC запуск не повторяется. `setsid` меняет сессию, но не родителя процесса. Демон собирает завершившиеся дочерние процессы; `KillMode=process` позволяет ВМ продолжить работу при остановке юнита. `wsm-linux stop` проверяет принадлежность PID и останавливает ВМ напрямую.
 
 ## Файлы и безопасность
 
-- Каталог данных (`$HAYATE_DATA_DIR`, по умолчанию `~/.local/share/hayate`) и каталог VM создаются с правами владельца; сокет демона и его каталог — `0700`/`0600`.
+- Каталог данных по умолчанию — `~/.local/share/hayate` (`$HAYATE_DATA_DIR`). Сокет демона создаётся с правами `0600`, каталог сокета — `0700`.
 - `plan.json` пишется во временный файл и переименовывается (атомарно).
-- QEMU слушает VNC только на `127.0.0.1` (по умолчанию `127.0.0.1:0` — случайный свободный порт), QMP — только Unix-сокет внутри каталога VM.
+- В режиме VNC значение по умолчанию `127.0.0.1:0` означает дисплей № 0 и TCP-порт 5900. QMP использует Unix-сокет в каталоге ВМ.
 - Гостевые хелперы (`ssh`, `apps`, `open`, `clipboard`, `screenshot`) ходят на `127.0.0.1:<ssh_port>` с `StrictHostKeyChecking=accept-new` и отдельным `known_hosts` в каталоге VM; ключ по умолчанию генерируется в `assets/ssh/id_ed25519` (права `0600`).
-- Внешние данные: Apple recovery (подпись chunklist проверяется ключом Apple), OpenCore/OVMF — фиксированный коммит OSX-KVM, проверка точного размера файлов.
+- Загрузчик проверяет подпись манифеста Apple и контрольные суммы блоков Recovery. Для новых загрузок OpenCore/OVMF проверяет размер и SHA-256; пользовательские файлы и старый кэш OpenCore могут отличаться от закреплённой ревизии.
 
 ## Тестовые стратегии
 
@@ -131,15 +131,18 @@ wsm-linux разделён на «горячий» C++23 движок и Rust-в
 | | `input` | строка ввода и прокрутка |
 | | `charts` | спарклайны, бары, единицы, история |
 | | `data` | пути, события, логи, share, планы |
-| | `actions` | старт/стоп/клон/удаление/ssh/view |
+| | `actions` | запуск, остановка, клонирование, удаление, SSH, VNC, QMP и приложения |
 | | `theme` | цвета и стили |
 | | `ui/*` | отрисовка вкладок и оверлеев |
 | `hayate-cli` | `keyscmd` | команды `wsm-linux keys ...` |
 | | `memcmd` | QMP-команды, VNC, память |
-| | `vm` | up/start/stop/status/logs/snapshot |
+| | `vm` | up/start/stop/status/logs, диски и снимки |
 | | `doctor` | диагностика окружения |
 | | `setupcmd` | recovery, OpenCore, OVMF |
-| | `sharecmd` | WebDAV и передача файлов |
+| | `sharecmd` | WebDAV |
+| | `sshcmd` | SSH, приложения, буфер обмена и скриншоты |
+| | `desktop` | экспорт ярлыков приложений Linux |
+| | `bundle` | передача приложений и проверка манифестов |
 
 ## Направления развития
 
@@ -148,15 +151,6 @@ wsm-linux разделён на «горячий» C++23 движок и Rust-в
 - Расширить `events` и `history` до общих серий для CLI-графиков.
 - Покрыть C++ клавиатурный модуль интеграцией с `qmp_cli` для `input-send-event`.
 - Добавить в TUI редактирование конфигурации и запуск `wsm-linux keys type` в гостя.
-
-## Обновлённая тестовая стратегия
-
-- C++: `hayate-engine-tests` (JSON, планировщик, probe, QMP, memopt, scheduler) и `hayate-keyboard-tests` (алиасы, аккорды, JSON `send-key`/`input-send-event`, HMP, US-текст).
-- `hayate-input`: 39 тестов (раскладки, locale, keysym, VNC, QMP-билдеры, типизация текста, сокращения).
-- `hayate-proto`: 50 тестов (конфиг, state, rpc, units, history, events, plan_report, snapshot-парсер).
-- `hayate-tui`: 105 модульных тестов + 5 интеграционных тестов рендеринга (`tests/render.rs`) + 3 процессных теста бинарника (`tests/cli.rs`: TTY-guard, `--help`/`--version`, ошибки аргументов).
-- `hayate-cli`: юнит-тесты команд/ключей + 11 интеграционных тестов реального бинарника (`tests/cli.rs`).
-- Полный гейт: `scripts/check.sh` (generated-check, fmt, clippy `-D warnings`, `cargo test --workspace --locked`, `ctest`); CI повторяет его.
 
 ## Сборка и проверка
 

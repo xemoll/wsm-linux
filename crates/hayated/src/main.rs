@@ -10,16 +10,14 @@ use clap::Parser;
 use hayate_proto::engine;
 use hayate_proto::paths;
 use hayate_proto::rpc::{Request, Response};
-use hayate_proto::state::{self, VmMetrics};
+use hayate_proto::state;
 use hayate_proto::{validate_vm_name, VERSION};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -47,18 +45,6 @@ struct Daemon {
     ops: Mutex<()>,
 }
 
-fn send_signal(pid: i64, sig: i32) {
-    if pid > 0 {
-        unsafe {
-            libc::kill(pid as libc::pid_t, sig);
-        }
-    }
-}
-
-fn pid_alive(pid: i64) -> bool {
-    pid > 0 && state::pid_alive(pid)
-}
-
 fn tail_file_lines(path: &Path, n: usize) -> Result<Vec<String>, String> {
     let file =
         fs::File::open(path).map_err(|err| format!("cannot open {}: {err}", path.display()))?;
@@ -81,87 +67,9 @@ async fn start_vm(daemon: &Daemon, name: &str) -> Result<Value> {
     valid_name(name)?;
     let _guard = daemon.ops.lock().await;
     let vm_dir = paths::vm_dir(name);
-    let plan_file = paths::plan_path(name);
-    if !plan_file.is_file() {
-        bail!(
-            "no plan.json for '{name}' at {} — create it with `hayate up {name}` once (or `hayate plan {name}` writes a preview only)",
-            plan_file.display()
-        );
-    }
-    if let Some(s) = state::read_state(&vm_dir).map_err(|e| anyhow!(e))? {
-        if pid_alive(s.engine_pid) || pid_alive(s.qemu_pid) {
-            bail!(
-                "VM '{name}' is already running (engine pid {}, qemu pid {})",
-                s.engine_pid,
-                s.qemu_pid
-            );
-        }
-    }
-    let engine_bin = paths::engine_bin().ok_or_else(|| {
-        anyhow!("hayate-engine binary not found (set HAYATE_ENGINE or install it in PATH)")
-    })?;
-    fs::create_dir_all(&vm_dir).with_context(|| format!("cannot create {}", vm_dir.display()))?;
-    let runner_log = vm_dir.join("runner.log");
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&runner_log)
-        .with_context(|| format!("cannot open {}", runner_log.display()))?;
-    let log2 = log.try_clone()?;
-    let mut cmd = Command::new(&engine_bin);
-    cmd.arg("run")
-        .arg("--plan")
-        .arg(&plan_file)
-        .arg("--state")
-        .arg(paths::state_path(name))
-        .arg("--events")
-        .arg(paths::events_path(name))
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log2));
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("cannot spawn {}", engine_bin.display()))?;
-    let began = Instant::now();
-    let mut ready = None;
-    while began.elapsed() < Duration::from_secs(6) {
-        if let Some(s) = state::read_state(&vm_dir).map_err(|e| anyhow!(e))? {
-            if state::launch_ready(&s, child.id()) {
-                ready = Some(s);
-                break;
-            }
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            let tail = tail_file_lines(&runner_log, 20).unwrap_or_default();
-            bail!(
-                "engine runner exited with {status}{}",
-                if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n--- runner.log ---\n{}", tail.join("\n"))
-                }
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let Some(s) = ready else {
-        send_signal(i64::from(child.id()), libc::SIGTERM);
-        tokio::task::spawn_blocking(move || child.wait());
-        bail!(
-            "engine did not report a running QEMU within 6s (see {})",
-            runner_log.display()
-        );
-    };
-    // Reap the runner whenever it exits so it never lingers as a zombie.
-    tokio::task::spawn_blocking(move || {
-        let _ = child.wait();
-    });
+    let s = tokio::task::spawn_blocking(move || engine::start_saved(&vm_dir))
+        .await?
+        .map_err(anyhow::Error::msg)?;
     Ok(json!({
         "name": name,
         "started": true,
@@ -176,56 +84,13 @@ async fn stop_vm(daemon: &Daemon, name: &str) -> Result<Value> {
     valid_name(name)?;
     let _guard = daemon.ops.lock().await;
     let vm_dir = paths::vm_dir(name);
-    let Some(s) = state::read_state(&vm_dir).map_err(|e| anyhow!(e))? else {
-        bail!("no VM state for '{name}' in {}", vm_dir.display());
-    };
-    let engine_alive = pid_alive(s.engine_pid);
-    let qemu_alive = pid_alive(s.qemu_pid);
-    if !engine_alive && !qemu_alive {
-        return Ok(
-            json!({ "name": name, "stopped": true, "already_stopped": true, "forced": false }),
-        );
-    }
-    if engine_alive {
-        send_signal(s.engine_pid, libc::SIGTERM);
-    }
-    if qemu_alive {
-        send_signal(s.qemu_pid, libc::SIGTERM);
-    }
-    let began = Instant::now();
-    let mut forced = false;
-    loop {
-        let ea = pid_alive(s.engine_pid);
-        let qa = pid_alive(s.qemu_pid);
-        if !ea && !qa {
-            break;
-        }
-        if began.elapsed() >= Duration::from_secs(12) {
-            forced = true;
-            if ea {
-                send_signal(s.engine_pid, libc::SIGKILL);
-            }
-            if qa {
-                send_signal(s.qemu_pid, libc::SIGKILL);
-            }
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < deadline && (pid_alive(s.engine_pid) || pid_alive(s.qemu_pid)) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    if pid_alive(s.engine_pid) || pid_alive(s.qemu_pid) {
-        bail!("'{name}' is still alive after SIGKILL");
-    }
-    Ok(json!({
-        "name": name,
-        "stopped": true,
-        "already_stopped": false,
-        "forced": forced,
-        "waited_ms": began.elapsed().as_millis() as u64,
-    }))
+    let (already_stopped, forced, waited_ms) =
+        tokio::task::spawn_blocking(move || state::stop(&vm_dir, Duration::from_secs(12)))
+            .await?
+            .map_err(anyhow::Error::msg)?;
+    Ok(
+        json!({ "name": name, "stopped": true, "already_stopped": already_stopped, "forced": forced, "waited_ms": waited_ms }),
+    )
 }
 
 fn vm_metrics_for(name: &str) -> Result<Value> {
@@ -234,14 +99,13 @@ fn vm_metrics_for(name: &str) -> Result<Value> {
     let Some(s) = state::read_state(&vm_dir).map_err(|e| anyhow!(e))? else {
         bail!("no VM state for '{name}'");
     };
-    let metrics: Option<VmMetrics> = if pid_alive(s.qemu_pid) {
+    let running = s.qemu_alive(&vm_dir);
+    let metrics = if running {
         state::vm_metrics(s.qemu_pid)
     } else {
         None
     };
-    Ok(
-        json!({ "name": name, "pid": s.qemu_pid, "running": pid_alive(s.qemu_pid), "metrics": metrics }),
-    )
+    Ok(json!({"name": name, "pid": s.qemu_pid, "running": running, "metrics": metrics}))
 }
 
 fn logs_for(name: &str, kind: &str, lines: usize) -> Result<Value> {
@@ -271,14 +135,10 @@ fn qmp_for(name: &str, method: &str) -> Result<Value> {
     let Some(s) = state::read_state(&vm_dir).map_err(|e| anyhow!(e))? else {
         bail!("no VM state for '{name}'");
     };
-    if !(pid_alive(s.engine_pid) || pid_alive(s.qemu_pid)) {
+    if !s.qemu_alive(&vm_dir) {
         bail!("VM '{name}' is not running");
     }
-    let sock = if !s.qmp.is_empty() {
-        PathBuf::from(&s.qmp)
-    } else {
-        paths::qmp_socket_path(name)
-    };
+    let sock = paths::qmp_socket_path(name);
     if !sock.exists() {
         bail!("QMP socket {} does not exist", sock.display());
     }
@@ -306,6 +166,11 @@ async fn handle_request(daemon: &Daemon, req: Request) -> Result<Value> {
         "list_vms" => Ok(json!({ "vms": state::list_vms(&paths::vms_dir()) })),
         "start" => {
             let name = param_str(&params, "name")?;
+            if let Some(dir) = params.get("vm_dir").and_then(Value::as_str) {
+                if Path::new(dir) != paths::vm_dir(&name) {
+                    bail!("hayated uses a different data directory — run wsm-linux up {name} --detach or restart hayated with the matching HAYATE_DATA_DIR");
+                }
+            }
             start_vm(daemon, &name).await
         }
         "stop" => {
@@ -380,7 +245,10 @@ async fn run(socket: PathBuf) -> Result<()> {
     let parent = socket.parent().unwrap_or_else(|| Path::new("."));
     paths::ensure_private_dir(parent)
         .with_context(|| format!("cannot prepare {}", parent.display()))?;
-    if socket.exists() {
+    if let Ok(metadata) = socket.symlink_metadata() {
+        if !metadata.file_type().is_socket() {
+            bail!("refusing to replace non-socket at {}", socket.display());
+        }
         if hayate_proto::rpc::ping(&socket) {
             bail!(
                 "another hayated is already listening on {}",

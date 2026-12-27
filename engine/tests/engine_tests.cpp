@@ -7,6 +7,7 @@
 #include "scheduler.hpp"
 #include "util.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -98,6 +99,8 @@ static void touch(const std::string& p) {
 
 static void test_planner() {
     Host h = probe_host();
+    h.mem_total_kib = 16384 * 1024;
+    h.mem_available_kib = 12288 * 1024;
     std::string dir = make_tmpdir();
     touch(dir + "/opencore.qcow2");
     touch(dir + "/code.fd");
@@ -118,6 +121,17 @@ static void test_planner() {
     CHECK(p.vcpus >= 1 && p.vcpus <= static_cast<int>(h.cores.size()));
     CHECK(p.memory_mib >= 512);
     CHECK(p.memory_mib <= h.memory_available_mib() - 2048 + 256);
+    {
+        auto constrained = h;
+        for (uint64_t available : {0, 1536, 2048, 3071}) {
+            constrained.mem_available_kib = available * 1024;
+            CHECK(!build_plan(constrained, s).errors.empty());
+        }
+        constrained.mem_available_kib = 3072 * 1024;
+        const auto minimal = build_plan(constrained, s);
+        CHECK(minimal.errors.empty());
+        CHECK_EQ(minimal.memory_mib, 1024);
+    }
     CHECK_EQ(p.vcpu_cpus.size(), static_cast<size_t>(p.vcpus));
     CHECK(!p.argv.empty());
     CHECK_EQ(p.argv[0], p.qemu_bin);
@@ -131,8 +145,23 @@ static void test_planner() {
     CHECK(has_arg("vmware-svga"));
     CHECK(has_arg("OpenCoreBoot"));
     CHECK(has_arg("MacHDD"));
+    {
+        auto installer = s;
+        installer.base_system = s.disk;
+        const auto install_plan = build_plan(h, installer);
+        const auto media = "id=BaseSystem,if=none,snapshot=on,format=raw,file=" + s.disk;
+        CHECK(std::find(install_plan.argv.begin(), install_plan.argv.end(), media) != install_plan.argv.end());
+    }
     CHECK(has_arg("qmp.sock"));
     CHECK(has_arg("hostfwd=tcp:127.0.0.1:2222-:22"));
+    {
+        auto invalid = s;
+        invalid.ssh_port = 0;
+        CHECK(!build_plan(h, invalid).errors.empty());
+        invalid.ssh_port = 2222;
+        invalid.guest_ssh_port = 65536;
+        CHECK(!build_plan(h, invalid).errors.empty());
+    }
     // The default profile uses hugepages when the host pool allows it and falls
     // back to anonymous RAM otherwise; assert the backend matches the plan flag
     // instead of assuming the test host has no hugepage pool.
@@ -261,6 +290,7 @@ static void test_planner() {
         CHECK_EQ(ap.audio_backend, std::string("pipewire"));
         CHECK_EQ(ap.audio_device, std::string("usb-audio"));
         CHECK_EQ(ap.display, std::string("gtk"));
+        CHECK(ap.vnc.empty());
         CHECK_EQ(ap.mouse, std::string("both"));
         bool has_boot_strict = false, has_l2 = false, has_audiodev = false, has_usb_audio = false;
         bool has_gtk = false, has_keymap = false, has_tablet = false, has_mouse = false, has_xhci_ports = false;
@@ -300,6 +330,7 @@ static void test_planner() {
         ns.disk_bus = "virtio";
         Plan np = build_plan(h, ns);
         CHECK(np.errors.empty());
+        CHECK(np.vnc.empty());
         bool has_audiodev = false, has_usb_audio = false, has_tablet = false;
         bool has_mouse = false, has_sdl = false, has_num_queues = false;
         for (const auto& tok : np.argv) {
@@ -543,6 +574,11 @@ static void test_cache_and_capture() {
     std::string out = run_capture_line({"/bin/sh", "-c", "printf 'first line\\nsecond line\\n'"}, &rc);
     CHECK_EQ(rc, 0);
     CHECK_EQ(out, std::string("first line"));
+    CHECK_EQ(run_capture_line({"/bin/sh", "-c", "printf 'ready\\n'; sleep 0.02; printf '%070000d' 1; exit 9"}, &rc),
+             std::string("ready"));
+    CHECK_EQ(rc, 9);
+    CHECK_EQ(run_capture_line({"/bin/sh", "-c", "printf '%070000d' 1"}, &rc), std::string(65536, '0'));
+    CHECK_EQ(rc, 0);
     CHECK_EQ(run_capture_line({"/bin/sh", "-c", "printf 'no-newline'"}, &rc), std::string("no-newline"));
     CHECK_EQ(rc, 0);
     CHECK_EQ(run_capture_line({"/bin/sh", "-c", "echo oops >&2; exit 7"}, &rc), std::string(""));
@@ -551,6 +587,8 @@ static void test_cache_and_capture() {
     CHECK_EQ(rc, 127);
     auto t0 = std::chrono::steady_clock::now();
     CHECK_EQ(run_capture_line({"/bin/sh", "-c", "sleep 5"}, &rc, 120), std::string(""));
+    CHECK_EQ(rc, 124);
+    CHECK_EQ(run_capture_line({"/bin/sh", "-c", "printf 'early\\n'; exec 1>&-; exec sleep 3"}, &rc, 120), std::string(""));
     CHECK_EQ(rc, 124);
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                        std::chrono::steady_clock::now() - t0).count();

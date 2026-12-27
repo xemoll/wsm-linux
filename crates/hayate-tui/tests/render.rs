@@ -173,7 +173,27 @@ fn confirm_overlay_renders_for_delete() {
     let screen = render(&app, 120, 36);
     assert!(screen.contains("Delete VM"));
     assert!(screen.contains("alpha"));
+    assert!(screen.contains("[y] yes"));
+    press(&mut app, KeyCode::Enter);
+    assert!(render(&app, 120, 36).contains("Delete VM"));
     // Cancel keeps the VM and closes the modal.
     press(&mut app, KeyCode::Esc);
     assert_eq!(app.vms.len(), 1);
+}
+
+#[test]
+fn stop_warns_about_unsaved_work_and_needs_explicit_approval() {
+    let tmp = TempDir::new("stop");
+    write_plan(&tmp.path, "alpha");
+    let mut app = App::without_host_probes(Paths::rooted(&tmp.path));
+    press(&mut app, KeyCode::Char('x'));
+    for key in [KeyCode::Enter, KeyCode::Char('x')] {
+        press(&mut app, key);
+        let screen = render(&app, 120, 36);
+        assert!(screen.contains("Stop VM alpha"));
+        assert!(screen.contains("SIGTERM"));
+        assert!(screen.contains("[y] yes"));
+    }
+    press(&mut app, KeyCode::Esc);
+    assert!(!render(&app, 120, 36).contains("Stop VM alpha"));
 }

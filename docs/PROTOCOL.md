@@ -52,20 +52,19 @@
 ### Детали методов
 
 **`start`**
-- Проверяет имя VM (`validate_vm_name`), наличие `vms/<name>/plan.json` (создаётся командой `wsm-linux up <name>`; `wsm-linux plan` его не пишет), отсутствие живых PID в `vm-state.json`.
-- Запускает `hayate-engine run --plan vms/<name>/plan.json --state vms/<name>/vm-state.json --events vms/<name>/events.jsonl` в отдельной сессии (`setsid`), stdin = `/dev/null`, stdout/stderr дописываются в `vms/<name>/runner.log`.
-- Ждёт до 6 с появления живого `engine_pid` или `qemu_pid` в `vm-state.json`. При преждевременном выходе раннера или таймауте возвращает ошибку с хвостом `runner.log`.
-- Движок переподхватывается фоновой задачей, чтобы не оставаться зомби.
+- Проверяет имя VM, наличие `vms/<name>/plan.json` и состояние процессов. Если передан необязательный `vm_dir`, он должен совпадать с каталогом ВМ у демона.
+- Запускает `hayate-engine run --plan vms/<name>/plan.json --locked-stdin` в отдельной сессии (`setsid`). Через stdin передаётся дескриптор блокировки; stdout/stderr дописываются в `runner.log`.
+- Ждёт до 6 с состояния `running` с PID нового движка и работающего QEMU, соответствующими каталогу ВМ. Готовность гостевой ОС и SSH это не гарантирует. При ошибке запуска возвращает диагностику из `runner.log`. Завершения движка дожидается отдельный поток.
 
 **`stop`**
-- Читает `vm-state.json`; если PID движка/QEMU уже мертвы → `already_stopped: true`, `forced: false`.
+- Читает `vm-state.json` и проверяет аргументы процессов через `/proc`. Мёртвый или повторно использованный другим процессом PID не получает сигнал. Если нет подходящих процессов → `already_stopped: true`, `forced: false`.
 - Посылает `SIGTERM` живому движку и QEMU; ждёт до 12 с. По таймауту — `SIGKILL` обоим, `forced: true`, ожидание до 3 с. Если процессы всё ещё живы — ошибка.
 
 **`metrics`** — `rss_kib`, `vsz_kib`, `threads`, `cpu_seconds`, `uptime_s` из `/proc/<qemu_pid>` (для живого QEMU), иначе `metrics: null`.
 
 **`logs`** — читает последние `lines` строк файла (окно до 4 MiB с конца; при обрезке первая неполная строка отбрасывается). `kind` по умолчанию `serial`.
 
-**`qmp`** — проверяет, что VM запущена, берёт путь сокета из `vm-state.json` (`qmp`) или `vms/<name>/qmp.sock`, вызывает `hayate-engine qmp --socket <sock> <method>` с таймаутом 3 с. Допустимые методы: `status`, `ping`, `quit`.
+**`qmp`** — проверяет процесс QEMU и вызывает `hayate-engine qmp --socket vms/<name>/qmp.sock <method>` с таймаутом 3 с. Методы RPC: `status`, `ping`, `quit`. Команды CLI `pause`, `resume` и `shutdown` обращаются к QMP напрямую. `shutdown` подтверждает отправку `system_powerdown`, а не завершение работы гостя, и не вызывает `stop` по таймауту.
 
 ### Форматы вспомогательных объектов
 
@@ -78,7 +77,7 @@
   "engine_pid": 1234, "qemu_pid": 1235, "alive": true,
   "vcpus": 6, "memory_mib": 8192, "ssh_port": 2222,
   "qmp": "/home/u/.local/share/hayate/vms/macos/qmp.sock",
-  "vnc": "127.0.0.1:5900",
+  "vnc": "127.0.0.1:0",
   "started_at": 1797690000, "started_at_iso": "2026-...Z",
   "stopped_at": 0, "exit_code": null, "term_signal": null,
   "plan_ready": true, "state_present": true

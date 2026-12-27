@@ -4,6 +4,10 @@ use anyhow::{Context, Result};
 use hayate_proto::engine;
 use hayate_proto::paths;
 use serde_json::{json, Value};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 use super::util;
 use super::Ctx;
@@ -70,6 +74,27 @@ fn tool_present(probe: &Value, name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn vm_available_bytes(path: &Path) -> io::Result<u64> {
+    for dir in path.ancestors() {
+        let directory = match std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(dir)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !dir.is_symlink() => continue,
+            Err(err) => return Err(err),
+        };
+        let mut stats = std::mem::MaybeUninit::uninit();
+        if unsafe { libc::fstatvfs(directory.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let stats = unsafe { stats.assume_init() };
+        return Ok(stats.f_bavail.saturating_mul(stats.f_frsize));
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
 pub fn run(ctx: &Ctx) -> Result<i32> {
     let probe = engine::probe().context("cannot run hayate-engine probe")?;
     let assets = paths::assets_dir();
@@ -92,7 +117,9 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         },
     );
 
-    if !std::env::var("WSM_OSK").is_ok_and(|value| value.len() == 64 && !value.contains(',')) {
+    let osk_configured =
+        std::env::var("WSM_OSK").is_ok_and(|value| value.len() == 64 && !value.contains(','));
+    if !osk_configured {
         push(
             &mut checks,
             "osk",
@@ -333,7 +360,8 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     }
 
     // --- Firmware and boot assets ---
-    match hayate_setup::find_ovmf(&assets) {
+    let ovmf = hayate_setup::find_ovmf(&assets);
+    match &ovmf {
         Some(o) => push(
             &mut checks,
             "ovmf",
@@ -355,8 +383,9 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         ),
     }
     let oc = hayate_setup::opencore_asset_path(&assets);
-    let oc_size = std::fs::metadata(&oc).map(|m| m.len()).unwrap_or(0);
-    if oc_size >= 1_000_000 {
+    let oc_size = hayate_setup::assets::asset_size(&oc);
+    let opencore_present = oc_size >= hayate_setup::assets::OPENCORE_MIN_BYTES;
+    if opencore_present {
         push(
             &mut checks,
             "opencore",
@@ -378,14 +407,14 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     let rec_dir = hayate_setup::recovery_dir(&assets);
     let base = rec_dir.join("BaseSystem.img");
     let dmg = rec_dir.join("RecoveryImage.dmg");
-    if base.is_file() {
-        let sz = std::fs::metadata(&base).map(|m| m.len()).unwrap_or(0);
+    let media_size = hayate_setup::assets::asset_size(&base);
+    if media_size > 0 {
         push(
             &mut checks,
             "recovery",
             "macOS installation media",
             "ok",
-            format!("{} ({})", base.display(), util::human_bytes(sz)),
+            format!("{} ({})", base.display(), util::human_bytes(media_size)),
             None,
         );
     } else if dmg.is_file() {
@@ -492,29 +521,34 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     }
 
     // --- Disk space ---
-    let avail = probe
-        .pointer("/disk/home_avail_bytes")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let gib = avail / (1024 * 1024 * 1024);
-    let disk_status = if gib >= 64 {
-        "ok"
-    } else if gib >= 32 {
-        "warn"
-    } else {
-        "fail"
+    let storage = paths::vms_dir();
+    let (status, detail, fix) = match vm_available_bytes(&storage) {
+        Ok(bytes) => {
+            let gib = bytes / (1024 * 1024 * 1024);
+            let status = match gib {
+                0..=31 => "fail",
+                32..=63 => "warn",
+                _ => "ok",
+            };
+            (
+                status,
+                format!("{gib} GiB available for {}", storage.display()),
+                (gib < 64).then_some("free disk space: macOS disk image + recovery DMG + snapshots need roughly 50 GiB"),
+            )
+        }
+        Err(err) => (
+            "fail",
+            format!("cannot check {}: {err}", storage.display()),
+            Some("check --data-dir and the VM directory permissions"),
+        ),
     };
     push(
         &mut checks,
         "disk",
-        "Free space under $HOME",
-        disk_status,
-        format!("{} GiB available", gib),
-        if disk_status == "ok" {
-            None
-        } else {
-            Some("free disk space: macOS disk image + recovery DMG + snapshots need roughly 50 GiB")
-        },
+        "Free space for VM disks",
+        status,
+        detail,
+        fix,
     );
 
     // --- GPU and audio ---
@@ -587,9 +621,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     );
 
     // --- Input / Display / Clipboard ---
-    let has_vnc = ["vncviewer", "wlvncc", "gvncviewer", "remmina", "krdc"]
-        .iter()
-        .any(|t| hayate_setup::find_tool(t).is_some());
+    let has_vnc = super::memcmd::find_vnc_viewer().is_some();
     let has_wl_clip = hayate_setup::find_tool("wl-copy").is_some()
         && hayate_setup::find_tool("wl-paste").is_some();
     let input_status = if has_vnc { "ok" } else { "warn" };
@@ -623,10 +655,13 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     }
     let summary = json!({ "ok": counts[0], "warn": counts[1], "fail": counts[2], "info": counts[3], "total": checks.len() });
     let ready = counts[2] == 0;
+    let boot_prerequisites_met = ready && osk_configured && ovmf.is_some() && opencore_present;
 
     if ctx.json {
         util::print_json(&json!({
             "ready": ready,
+            "boot_prerequisites_met": boot_prerequisites_met,
+            "install_media_present": media_size > 0,
             "summary": summary,
             "checks": checks.iter().map(Check::to_json).collect::<Vec<_>>(),
         }))?;
@@ -651,8 +686,10 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             counts[1],
             counts[2],
             counts[3],
-            if ready {
-                "host is ready to run macOS (see warnings for setup steps)"
+            if boot_prerequisites_met {
+                "host checks passed; verify your VM disk and settings with wsm-linux plan <vm>"
+            } else if ready {
+                "host checks passed; missing boot prerequisites (check OSK, OVMF and OpenCore)"
             } else {
                 "fix the failed checks before booting"
             }
@@ -664,6 +701,16 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_space_uses_existing_parent_but_rejects_files() {
+        let dir = std::env::temp_dir().join(format!("wsm-storage-{}", std::process::id()));
+        assert!(vm_available_bytes(&dir.join("vms")).is_ok());
+        assert!(!dir.exists());
+        let file = std::env::current_exe().unwrap();
+        assert!(vm_available_bytes(&file).is_err());
+        assert!(vm_available_bytes(&file.join("vms")).is_err());
+    }
 
     #[test]
     fn version_parsing() {

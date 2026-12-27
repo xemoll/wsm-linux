@@ -48,6 +48,12 @@ pub fn argv_strings(plan: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub fn guest_ssh_port(plan: &Value) -> u64 {
+    plan.get("guest_ssh_port")
+        .and_then(Value::as_u64)
+        .unwrap_or(22)
+}
+
 impl PlanFeatures {
     /// Extract features from a parsed plan object. Unknown shapes yield the
     /// default value rather than an error; callers can check `is_empty`.
@@ -324,6 +330,11 @@ pub fn diff_plans(before: &Value, after: &Value) -> Vec<Change> {
         b.memory_mib.to_string(),
     );
     push("ssh_port", a.ssh_port.to_string(), b.ssh_port.to_string());
+    push(
+        "guest_ssh_port",
+        guest_ssh_port(before).to_string(),
+        guest_ssh_port(after).to_string(),
+    );
     push("disk_bus", a.disk_bus, b.disk_bus);
     push("cache", a.cache, b.cache);
     push("aio", a.aio, b.aio);
@@ -462,11 +473,13 @@ mod tests {
         let mut b = sample_plan();
         b["vcpus"] = json!(8);
         b["memory_mib"] = json!(16384);
+        b["guest_ssh_port"] = json!(3022);
         b["argv"].as_array_mut().unwrap().push(json!("-snapshot"));
         let changes = diff_plans(&a, &b);
         let fields: Vec<&str> = changes.iter().map(|c| c.field.as_str()).collect();
         assert!(fields.contains(&"vcpus"));
         assert!(fields.contains(&"memory_mib"));
+        assert!(fields.contains(&"guest_ssh_port"));
         assert!(fields.contains(&"argv"));
         assert!(!fields.contains(&"name"));
         assert_eq!(diff_plans(&a, &a), Vec::new());

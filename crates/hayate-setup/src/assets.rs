@@ -90,7 +90,9 @@ pub fn ovmf_candidates(assets_dir: &Path) -> Vec<(PathBuf, PathBuf)> {
             PathBuf::from("/usr/share/edk2/ovmf/OVMF_VARS_4M.fd"),
         ),
     ];
-    list.retain(|(c, v)| c.is_file() && v.is_file());
+    list.retain(|(code, vars)| {
+        asset_size(code) >= OVMF_CODE_MIN_BYTES && asset_size(vars) >= OVMF_VARS_MIN_BYTES
+    });
     list
 }
 
@@ -143,8 +145,11 @@ pub fn fetch_ovmf(assets_dir: &Path) -> Result<OvmfPaths> {
     Ok(OvmfPaths { code, vars })
 }
 
-fn file_len(p: &Path) -> u64 {
-    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+pub fn asset_size(p: &Path) -> u64 {
+    std::fs::metadata(p)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map_or(0, |meta| meta.len())
 }
 
 /// Copy the OVMF variable store into the VM directory so each VM gets its own
@@ -153,15 +158,24 @@ pub fn ensure_vars_copy(seed_vars: &Path, vm_dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(vm_dir)
         .with_context(|| format!("cannot create {}", vm_dir.display()))?;
     let dest = vm_dir.join("OVMF_VARS.fd");
-    if !dest.is_file() || file_len(&dest) < OVMF_VARS_MIN_BYTES {
-        std::fs::copy(seed_vars, &dest).with_context(|| {
-            format!(
-                "cannot copy OVMF vars from {} to {}",
-                seed_vars.display(),
-                dest.display()
-            )
-        })?;
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) if meta.is_file() && meta.len() >= OVMF_VARS_MIN_BYTES => return Ok(dest),
+        Ok(_) => bail!(
+            "invalid VM NVRAM at {}; back it up and restore a valid regular file before starting",
+            dest.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
+    let pending = crate::http::PendingFile::new(&dest)?;
+    let mut seed = std::fs::File::open(seed_vars)?;
+    let mut copy = std::fs::File::options().write(true).open(&pending.0)?;
+    if std::io::copy(&mut seed, &mut copy)? < OVMF_VARS_MIN_BYTES {
+        bail!("OVMF vars template is too small: {}", seed_vars.display());
+    }
+    copy.sync_all()?;
+    std::fs::hard_link(&pending.0, &dest)
+        .with_context(|| format!("cannot create {}", dest.display()))?;
     Ok(dest)
 }
 
@@ -200,7 +214,7 @@ pub fn fetch_opencore(assets_dir: &Path, source: &OpenCoreSource) -> Result<Path
             efi::build_opencore_qcow2(src, dest)?;
         }
     }
-    let n = file_len(dest);
+    let n = asset_size(dest);
     if n < OPENCORE_MIN_BYTES {
         bail!("OpenCore.qcow2 is suspiciously small ({n} bytes); refusing to keep it");
     }
@@ -257,8 +271,12 @@ mod tests {
     fn candidates_only_include_existing_files() {
         let dir = std::env::temp_dir().join(format!("hayate-assets-{}", std::process::id()));
         std::fs::create_dir_all(ovmf_dir(&dir)).unwrap();
-        std::fs::write(ovmf_dir(&dir).join("OVMF_CODE_4M.fd"), vec![0u8; 16]).unwrap();
-        std::fs::write(ovmf_dir(&dir).join("OVMF_VARS-1920x1080.fd"), vec![0u8; 16]).unwrap();
+        let code = ovmf_dir(&dir).join("OVMF_CODE_4M.fd");
+        let vars = ovmf_dir(&dir).join("OVMF_VARS-1920x1080.fd");
+        std::fs::write(&code, vec![0u8; OVMF_CODE_MIN_BYTES as usize]).unwrap();
+        std::fs::write(&vars, [0; 16]).unwrap();
+        assert!(!ovmf_candidates(&dir).iter().any(|pair| pair.0 == code));
+        std::fs::write(&vars, vec![0u8; OVMF_VARS_MIN_BYTES as usize]).unwrap();
         let found = find_ovmf(&dir).expect("asset ovmf should be found first");
         assert_eq!(found.code, ovmf_dir(&dir).join("OVMF_CODE_4M.fd"));
         assert_eq!(found.vars, ovmf_dir(&dir).join("OVMF_VARS-1920x1080.fd"));
@@ -282,7 +300,7 @@ mod tests {
         std::fs::write(&src, vec![7u8; (OPENCORE_MIN_BYTES + 10) as usize]).unwrap();
         let dest = fetch_opencore(&dir, &OpenCoreSource::File(src)).unwrap();
         assert_eq!(dest, opencore_asset_path(&dir));
-        assert_eq!(file_len(&dest), OPENCORE_MIN_BYTES + 10);
+        assert_eq!(asset_size(&dest), OPENCORE_MIN_BYTES + 10);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -302,14 +320,26 @@ mod tests {
         let seed = dir.join("seed.fd");
         let vmdir = dir.join("vm");
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&seed, b"truncated").unwrap();
+        assert!(ensure_vars_copy(&seed, &vmdir).is_err());
+        assert_eq!(std::fs::read_dir(&vmdir).unwrap().count(), 0);
         std::fs::write(&seed, vec![1u8; OVMF_VARS_MIN_BYTES as usize + 1]).unwrap();
         let dest = ensure_vars_copy(&seed, &vmdir).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(dest.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         assert!(dest.starts_with(&vmdir));
-        assert_eq!(file_len(&dest), OVMF_VARS_MIN_BYTES + 1);
+        assert_eq!(asset_size(&dest), OVMF_VARS_MIN_BYTES + 1);
         // Existing per-VM vars must not be overwritten (NVRAM persists).
         std::fs::write(&dest, vec![2u8; OVMF_VARS_MIN_BYTES as usize + 1]).unwrap();
         ensure_vars_copy(&seed, &vmdir).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap()[0], 2);
+        std::fs::write(&dest, b"keep").unwrap();
+        assert!(ensure_vars_copy(&seed, &vmdir).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+        std::fs::remove_file(&dest).unwrap();
+        std::os::unix::fs::symlink(&seed, &dest).unwrap();
+        assert!(ensure_vars_copy(&seed, &vmdir).is_err());
+        assert!(dest.is_symlink());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,24 @@
 //! all VMs, liveness probing and /proc based metrics.
 
 use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub fn parse_vnc_endpoint(vnc: &str) -> Option<(String, u16)> {
+    let (host, display) = vnc.split(',').next()?.trim().rsplit_once(':')?;
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    if host.starts_with('-')
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:[]".contains(&byte))
+    {
+        return None;
+    }
+    Some((host.to_owned(), 5900u16.checked_add(display.parse().ok()?)?))
+}
 
 fn is_zero(n: &i64) -> bool {
     *n == 0
@@ -72,19 +89,166 @@ pub struct VmMetrics {
 pub fn read_state(vm_dir: &Path) -> Result<Option<VmState>, String> {
     let path = vm_dir.join("vm-state.json");
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map(Some)
+        Ok(text) => serde_json::from_str::<VmState>(&text)
+            .map(|mut state| {
+                if state.qemu_pid == 0 {
+                    state.qemu_pid = state.pid;
+                }
+                Some(state)
+            })
             .map_err(|e| format!("invalid state file {}: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
 }
 
-pub fn launch_ready(state: &VmState, runner: u32) -> bool {
-    state.engine_pid == i64::from(runner)
-        && state.status == "running"
-        && pid_alive(state.qemu_pid)
-        && pid_alive(state.engine_pid)
+fn has_arg(pid: i64, option: &[u8], value: &[u8]) -> bool {
+    if !(2..=i32::MAX as i64).contains(&pid) {
+        return false;
+    }
+    let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let mut args = cmdline.split(|byte| *byte == 0).skip(1);
+    if option == b"--plan" && args.next() != Some(b"run".as_slice()) {
+        return false;
+    }
+    args.clone()
+        .zip(args.skip(1))
+        .any(|pair| pair == (option, value))
+}
+
+fn qemu_matches(pid: i64, dir: &Path) -> bool {
+    has_arg(
+        pid,
+        b"-qmp",
+        format!("unix:{}/qmp.sock,server=on,wait=off", dir.display()).as_bytes(),
+    )
+}
+
+impl VmState {
+    fn active(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "starting" | "running" | "stopping" | "paused"
+        )
+    }
+
+    pub fn engine_alive(&self, dir: &Path) -> bool {
+        self.active()
+            && has_arg(
+                self.engine_pid,
+                b"--plan",
+                dir.join("plan.json").as_os_str().as_encoded_bytes(),
+            )
+    }
+
+    pub fn qemu_alive(&self, dir: &Path) -> bool {
+        self.active() && qemu_matches(self.qemu_pid, dir)
+    }
+
+    pub fn alive(&self, dir: &Path) -> bool {
+        self.qemu_alive(dir) || self.engine_alive(dir)
+    }
+
+    pub fn launch_ready(&self, dir: &Path, runner: u32) -> bool {
+        self.engine_pid == i64::from(runner)
+            && self.status == "running"
+            && self.qemu_alive(dir)
+            && self.engine_alive(dir)
+    }
+
+    pub fn signal(&self, dir: &Path, signal: i32) -> Result<bool, String> {
+        let mut sent = false;
+        for (pid, is_vm) in [
+            (self.qemu_pid, Self::qemu_alive as fn(&Self, &Path) -> bool),
+            (self.engine_pid, Self::engine_alive),
+        ] {
+            if !is_vm(self, dir) {
+                continue;
+            }
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as i32, 0) };
+            if fd < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) {
+                    continue;
+                }
+                return Err(format!("cannot open process {pid}: {error}"));
+            }
+            let handle = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+            if !is_vm(self, dir) {
+                continue;
+            }
+            if unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    handle.as_raw_fd(),
+                    signal,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            } < 0
+            {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(format!("cannot signal process {pid}: {error}"));
+                }
+            } else {
+                sent = true;
+            }
+        }
+        Ok(sent)
+    }
+}
+
+pub fn stop(dir: &Path, timeout: Duration) -> Result<(bool, bool, u64), String> {
+    let vm = read_state(dir)?.ok_or_else(|| format!("no VM state in {}", dir.display()))?;
+    let began = Instant::now();
+    if !vm.signal(dir, libc::SIGTERM)? {
+        return Ok((true, false, 0));
+    }
+    let mut forced = false;
+    while vm.alive(dir) {
+        if began.elapsed() >= timeout {
+            if forced {
+                if began.elapsed().saturating_sub(timeout) >= Duration::from_secs(3) {
+                    return Err(format!("VM still alive after SIGKILL: {}", dir.display()));
+                }
+            } else {
+                vm.signal(dir, libc::SIGKILL)?;
+                forced = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok((false, forced, began.elapsed().as_millis() as u64))
+}
+
+pub fn lock_stopped(dir: &Path) -> Result<File, String> {
+    if dir.is_symlink() {
+        return Err(format!("refusing linked VM directory: {}", dir.display()));
+    }
+    let lock = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join("vm-state.json.lock"))
+        .map_err(|err| format!("cannot open VM lock at {}: {err}", dir.display()))?;
+    lock.try_lock().map_err(|err| {
+        format!(
+            "VM is already starting or running, or being modified ({}): {err}",
+            dir.display()
+        )
+    })?;
+    if read_state(dir)?.is_some_and(|state| state.alive(dir)) {
+        return Err(format!(
+            "VM is already starting or running: {}",
+            dir.display()
+        ));
+    }
+    Ok(lock)
 }
 
 /// Is the pid alive and not a zombie? Reads `/proc/<pid>/stat`.
@@ -109,7 +273,7 @@ pub fn pid_alive(pid: i64) -> bool {
 
 /// Read a `/proc/<pid>/...` process into metrics.
 pub fn vm_metrics(pid: i64) -> Option<VmMetrics> {
-    if !pid_alive(pid) {
+    if pid <= 1 {
         return None;
     }
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
@@ -130,6 +294,9 @@ pub fn vm_metrics(pid: i64) -> Option<VmMetrics> {
     let close = stat.rfind(')')?;
     let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
     // After comm: state(0) ppid(1) ... utime(11) stime(12) ... starttime(19)
+    if matches!(fields.first().copied(), Some("Z" | "X" | "x")) {
+        return None;
+    }
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
     let start_ticks: u64 = fields.get(19)?.parse().ok()?;
@@ -156,6 +323,16 @@ fn parse_kib(v: &str) -> u64 {
 
 /// Build a summary for one VM directory. Returns `None` when the directory has
 /// neither a state file nor a plan (i.e. it is not a VM).
+impl VmSummary {
+    pub fn metrics(&self, dir: &Path) -> Option<VmMetrics> {
+        if self.alive && qemu_matches(self.qemu_pid, dir) {
+            vm_metrics(self.qemu_pid)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn summarize_vm(dir: &Path) -> Option<VmSummary> {
     let name = dir.file_name()?.to_string_lossy().to_string();
     let state = read_state(dir).ok().flatten();
@@ -187,13 +364,11 @@ pub fn summarize_vm(dir: &Path) -> Option<VmSummary> {
             state_present: false,
         });
     };
-    let qemu_alive = pid_alive(s.qemu_pid);
-    let engine_alive = pid_alive(s.engine_pid);
-    let alive = qemu_alive || engine_alive;
+    let alive = s.alive(dir);
     let status = match s.status.as_str() {
-        "running" => {
+        "running" | "paused" | "stopping" => {
             if alive {
-                "running".into()
+                s.status.clone()
             } else {
                 "stale".into()
             }
@@ -208,11 +383,7 @@ pub fn summarize_vm(dir: &Path) -> Option<VmSummary> {
         other => other.to_string(),
     };
     Some(VmSummary {
-        name: if s.name.is_empty() {
-            name
-        } else {
-            s.name.clone()
-        },
+        name,
         profile: s.profile,
         stored_status: s.status,
         status,
@@ -267,7 +438,12 @@ pub fn list_vms(vms_dir: &Path) -> Vec<VmSummary> {
     };
     for entry in rd.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| crate::validate_vm_name(name).is_ok())
+        {
             if let Some(summary) = summarize_vm(&path) {
                 out.push(summary);
             }
@@ -298,7 +474,7 @@ mod tests {
     fn pid_alive_detects_self_and_bogus() {
         assert!(pid_alive(std::process::id() as i64));
         assert!(!pid_alive(0));
-        assert!(!pid_alive(1) || true); // pid 1 may exist; never assert false on a live system
+        assert!(!pid_alive(1));
         assert!(!pid_alive(999_999_999));
     }
 
@@ -335,19 +511,20 @@ mod tests {
         )
         .unwrap();
         let s = read_state(&vmdir).unwrap().unwrap();
-        assert!(launch_ready(&s, std::process::id()));
-        assert!(!launch_ready(&s, 0));
-        let mut starting = s.clone();
-        starting.status = "starting".into();
-        assert!(!launch_ready(&starting, std::process::id()));
-        starting.status = "running".into();
-        starting.qemu_pid = 0;
-        assert!(!launch_ready(&starting, std::process::id()));
+        assert!(!s.launch_ready(&vmdir, std::process::id()));
+        assert!(!s.signal(&vmdir, 0).unwrap());
         assert_eq!(s.vcpus, 4);
         let sum = summarize_vm(&vmdir).unwrap();
         assert_eq!(sum.name, "demo");
-        assert_eq!(sum.status, "running");
-        assert!(sum.alive);
+        assert_eq!(sum.status, "stale");
+        assert!(!sum.alive);
+        let lock = lock_stopped(&vmdir).unwrap();
+        assert!(lock_stopped(&vmdir).is_err());
+        drop(lock);
+        assert!(lock_stopped(&vmdir).is_ok());
+        let mut stopped = s;
+        stopped.status = "stopped".into();
+        assert!(!stopped.alive(&vmdir));
         assert_eq!(list_vms(&dir).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

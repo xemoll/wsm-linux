@@ -289,17 +289,17 @@ pub fn mean(values: &[f64]) -> f64 {
 
 /// CLI handler for `wsm-linux watch <name> [--samples N] [--interval-ms MS] [--csv]`.
 pub fn cmd_watch(ctx: &Ctx, name: &str, samples: u32, interval_ms: u64, csv: bool) -> Result<i32> {
+    hayate_proto::validate_vm_name(name).map_err(anyhow::Error::msg)?;
     let vm_dir = paths::vm_dir(name);
     let st = state::read_state(&vm_dir)
         .map_err(|e| anyhow!(e))?
         .ok_or_else(|| anyhow!("no state for VM '{name}' — start it with `wsm-linux up {name}`"))?;
-    let pid = if st.qemu_pid > 0 { st.qemu_pid } else { st.pid };
-    if pid <= 0 || !state::pid_alive(pid) {
+    if !st.qemu_alive(&vm_dir) {
         bail!("VM '{name}' is not running");
     }
-    let pid = pid as u32;
-    let disk_path = vm_dir.join("disk.qcow2");
-    let disk_opt = disk_path.exists().then_some(disk_path.as_path());
+    let pid = st.qemu_pid as u32;
+    let disk_path = super::vm::disk_path(&vm_dir).ok();
+    let disk_opt = disk_path.as_deref().filter(|path| path.is_file());
     let clk = host_clk_tck();
     let interval = Duration::from_millis(interval_ms.max(200));
 
@@ -321,6 +321,9 @@ pub fn cmd_watch(ctx: &Ctx, name: &str, samples: u32, interval_ms: u64, csv: boo
     for _i in 0..samples.max(1) {
         let start = Instant::now();
         thread::sleep(interval);
+        if !st.qemu_alive(&vm_dir) {
+            break;
+        }
         let Some(curr) = sample_process(pid, disk_opt) else {
             break;
         };

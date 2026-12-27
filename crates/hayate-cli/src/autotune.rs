@@ -173,11 +173,10 @@ pub fn cmd_autotune(
     let st = state::read_state(&vm_dir)
         .map_err(|e| anyhow!(e))?
         .ok_or_else(|| anyhow!("no state for VM '{name}' — start it with `wsm-linux up {name}`"))?;
-    let pid = if st.qemu_pid > 0 { st.qemu_pid } else { st.pid };
-    if pid <= 0 || !state::pid_alive(pid) {
+    if !st.qemu_alive(&vm_dir) {
         bail!("VM '{name}' is not running");
     }
-    let pid = pid as u32;
+    let pid = st.qemu_pid as u32;
     let total_passes = passes.max(1);
     let interval = Duration::from_millis(interval_ms.max(250));
     let mut results = Vec::new();
@@ -185,7 +184,7 @@ pub fn cmd_autotune(
     for i in 0..total_passes {
         if i > 0 {
             thread::sleep(interval);
-            if !state::pid_alive(pid as i64) {
+            if !st.qemu_alive(&vm_dir) {
                 break;
             }
         }

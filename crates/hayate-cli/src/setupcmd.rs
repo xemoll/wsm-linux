@@ -104,6 +104,10 @@ fn cmd_recovery(
         .clone()
         .unwrap_or_else(|| hayate_setup::recovery_dir(&assets));
     fs::create_dir_all(&dest).with_context(|| format!("cannot create {}", dest.display()))?;
+    let directory = fs::File::open(&dest)?;
+    directory
+        .try_lock()
+        .context("recovery directory is in use; let the other setup finish")?;
     let base = dest.join("BaseSystem.img");
 
     if !force && !no_convert && matches_product(&base, prod.short) {
@@ -226,8 +230,9 @@ fn cmd_opencore(
     } else {
         OpenCoreSource::Download
     };
-    let existing = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-    let reused = existing >= 1_000_000 && !force && !explicit;
+    let reused = !force
+        && !explicit
+        && hayate_setup::assets::asset_size(&dest) >= hayate_setup::assets::OPENCORE_MIN_BYTES;
     let opencore = if reused {
         dest.clone()
     } else {

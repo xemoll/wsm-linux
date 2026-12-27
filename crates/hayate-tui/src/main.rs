@@ -200,8 +200,23 @@ fn run_app(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
     let mut app = App::new();
     let mut redraw = true;
     loop {
-        if app.should_quit || STOP_REQUESTED.load(Ordering::SeqCst) {
+        if (app.should_quit && app.busy().is_none()) || STOP_REQUESTED.load(Ordering::SeqCst) {
             break;
+        }
+        if let Some(mut command) = app.ssh.take() {
+            terminal.show_cursor()?;
+            ratatui::try_restore()?;
+            let status = command.status();
+            crossterm::terminal::enable_raw_mode()?;
+            crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
+            terminal.clear()?;
+            app.refresh();
+            match status {
+                Ok(code) if code.success() => app.say("SSH session ended"),
+                Ok(code) => app.say_error(format!("SSH ended with {code}")),
+                Err(err) => app.say_error(format!("SSH failed: {err}")),
+            }
+            redraw = true;
         }
         if redraw {
             terminal.draw(|frame| ui::draw(frame, &app))?;
@@ -209,7 +224,7 @@ fn run_app(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
         }
         match event::poll(Duration::from_millis(POLL_MS)) {
             Ok(true) => match event::read() {
-                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press && !app.should_quit => {
                     app.handle_key(key);
                     redraw = true;
                 }

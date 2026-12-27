@@ -19,10 +19,10 @@ gpu = "vmware-svga"
 # Display resolution (WxH, e.g. 1920x1080). Applied directly via EDID/xres/yres when gpu = "std".
 resolution = "1920x1080"
 
-# VNC listener. "127.0.0.1:0" picks a free port; "" disables the display.
+# VNC display 0 listens on TCP port 5900; "" disables the VNC listener.
 vnc = "127.0.0.1:0"
 
-# Host port forwarded to guest port 22.
+# Host port forwarded to the guest SSH port configured under [ssh].
 ssh_port = 2222
 
 # Audio: -1 = auto (on if the host has a sound device), 0 = off, 1 = on.
@@ -59,7 +59,7 @@ extra_args = []
 user = "hayate"
 # Port inside the guest.
 port = 22
-# Private key for guest login; "" generates ~/.local/share/hayate/ssh/id_ed25519.
+# Private key for guest login; "" generates ~/.local/share/hayate/assets/ssh/id_ed25519.
 identity = ""
 # Connection timeout (seconds) for guest helpers.
 connect_timeout_s = 5
