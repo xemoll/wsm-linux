@@ -1,0 +1,23 @@
+[package]
+name = "hayate-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "hayate-tui -- terminal dashboard for Hayate VMs"
+
+[lib]
+name = "hayate_tui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hayate-tui"
+path = "src/main.rs"
+
+[dependencies]
+hayate-proto.workspace = true
+hayate-input.workspace = true
+anyhow.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+libc.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,18 @@
+# Hayate background supervisor daemon.
+# Install:  mkdir -p ~/.config/systemd/user && cp /usr/local/share/systemd/user/hayated.service ~/.config/systemd/user/
+#           systemctl --user daemon-reload && systemctl --user enable --now hayated
+[Unit]
+Description=Hayate VM supervisor (hayated JSON-RPC daemon)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/hayated
+Restart=on-failure
+RestartSec=2
+# VMs run in their own sessions (setsid) and must survive a daemon restart.
+KillMode=process
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target

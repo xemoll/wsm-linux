@@ -1,0 +1,60 @@
+wsm-linux (formerly Hayate) — NOTICE
+Copyright 2026 Hayate contributors
+
+Hayate is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Hayate does not bundle or redistribute any Apple software, Apple recovery
+images, OpenCore binaries, OVMF firmware or OSX-KVM files. Provisioning
+commands (`hayate setup ...`) download those files at runtime, at the user's
+request, directly from their respective upstream sources:
+
+1. OpenCorePkg (https://github.com/acidanthera/OpenCorePkg)
+   The macrecovery downloader in crates/hayate-setup/src/macrecovery.rs is a
+   Rust port of OpenCorePkg's `Utilities/macrecovery` tool (Apple recovery
+   session, chunklist parsing, RSA signature verification).
+   OpenCorePkg is distributed under the BSD 3-Clause License:
+
+   Copyright (c) OpenCorePkg contributors
+   All rights reserved.
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+   1. Redistributions of source code must retain the above copyright notice,
+      this list of conditions and the following disclaimer.
+   2. Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+   3. Neither the name of the copyright holder nor the names of its
+      contributors may be used to endorse or promote products derived from
+      this software without specific prior written permission.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+   ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+   LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+   CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+   SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+   INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+   CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+   ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+   POSSIBILITY OF SUCH DAMAGE.
+
+2. OSX-KVM (https://github.com/kholia/OSX-KVM)
+   `hayate setup opencore` and `hayate setup ovmf` download pinned files
+   (OpenCore.qcow2, OVMF_CODE_4M.fd, OVMF_VARS-1920x1080.fd) from the OSX-KVM
+   repository at commit 4c378a4b5e0b219783683012bec680325eb40719. The
+   upstream repository does not ship an explicit license file; therefore
+   Hayate does not redistribute those files. The user downloads them directly
+   from upstream and must respect upstream's terms.
+
+3. Apple recovery images
+   `hayate setup recovery` contacts Apple's public osrecovery service and
+   downloads a recovery image. macOS and Apple are trademarks of Apple Inc.
+   Hayate is not affiliated with, endorsed by or sponsored by Apple. Running
+   macOS is subject to Apple's license terms; users are responsible for
+   complying with them.
+
+4. Rust crates
+   Third-party crates used by Hayate are listed in Cargo.lock with their own
+   licenses; see `cargo metadata` or https://crates.io for details.

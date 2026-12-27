@@ -1,0 +1,467 @@
+#include "runner.hpp"
+
+#include "json.hpp"
+#include "util.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <map>
+#include <set>
+#include <sched.h>
+#include <string>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+namespace hayate {
+
+namespace {
+
+volatile sig_atomic_t g_stop_signal = 0;
+
+void on_signal(int sig) { g_stop_signal = sig; }
+
+struct AffinityRule {
+    std::string mode = "vcpu";
+    std::vector<std::vector<int>> vcpu;
+    std::vector<int> emulator;
+    std::vector<int> iothread;
+};
+
+struct EventLog {
+    std::string path;
+    bool write_line(const JsonWriter& w) const {
+        if (path.empty()) return true;
+        std::string line = w.str();
+        line.push_back('\n');
+        int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (fd < 0) return false;
+        ssize_t n = ::write(fd, line.data(), line.size());
+        ::close(fd);
+        return n == static_cast<ssize_t>(line.size());
+    }
+};
+
+bool parse_affinity(const JsonValue& plan, AffinityRule& rule) {
+    const JsonValue* aff = plan.find("affinity");
+    if (!aff || !aff->is_object()) return false;
+    rule.mode = aff->find("mode") ? aff->find("mode")->as_string("vcpu") : "vcpu";
+    if (const JsonValue* vc = aff->find("vcpu"); vc && vc->is_array()) {
+        for (const auto& e : vc->as_array()) {
+            std::vector<int> cpus;
+            if (e.is_array()) for (const auto& c : e.as_array()) cpus.push_back(static_cast<int>(c.as_int()));
+            rule.vcpu.push_back(std::move(cpus));
+        }
+    }
+    if (const JsonValue* em = aff->find("emulator"); em && em->is_array()) {
+        for (const auto& c : em->as_array()) rule.emulator.push_back(static_cast<int>(c.as_int()));
+    }
+    if (const JsonValue* io = aff->find("iothread"); io && io->is_array()) {
+        for (const auto& c : io->as_array()) rule.iothread.push_back(static_cast<int>(c.as_int()));
+    }
+    return true;
+}
+
+bool apply_affinity_to_tid(int tid, const std::vector<int>& cpus) {
+    if (cpus.empty()) return false;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c : cpus) {
+        if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set);
+    }
+    return ::sched_setaffinity(tid, sizeof(set), &set) == 0;
+}
+
+std::vector<int> cpus_for_comm(const std::string& comm, const AffinityRule& rule, bool& is_vcpu, int& vcpu_idx) {
+    is_vcpu = false;
+    vcpu_idx = -1;
+    if (comm.rfind("CPU ", 0) == 0) {
+        auto slash = comm.find("/KVM");
+        if (slash != std::string::npos) {
+            int idx = std::atoi(comm.substr(4, slash - 4).c_str());
+            if (idx >= 0 && idx < static_cast<int>(rule.vcpu.size())) {
+                is_vcpu = true;
+                vcpu_idx = idx;
+                return rule.vcpu[static_cast<size_t>(idx)];
+            }
+        }
+    }
+    if (comm.find("iothread") != std::string::npos) {
+        if (!rule.iothread.empty()) return rule.iothread;
+        return rule.emulator;
+    }
+    return rule.emulator;
+}
+
+struct PinStats {
+    int pinned_vcpu = 0;
+    int pinned_other = 0;
+    int failures = 0;
+};
+
+// Scan /proc/<pid>/task and pin newly seen threads. `seen` maps tid -> assigned mask hash (unused) / just set of tids.
+void scan_and_pin(pid_t pid, const AffinityRule& rule, std::set<int>& seen, PinStats& stats, EventLog& events, bool emit) {
+    std::string task_dir = "/proc/" + std::to_string(pid) + "/task";
+    auto tids = list_dir(task_dir);
+    JsonWriter ev;
+    int pinned_now = 0;
+    if (emit) {
+        ev.begin_object();
+        ev.kv("ts", unix_time_now());
+        ev.kv("event", "affinity");
+        ev.kv("mode", rule.mode);
+        ev.key("threads").begin_array();
+    }
+    for (const auto& name : tids) {
+        int tid = std::atoi(name.c_str());
+        if (tid <= 0 || seen.count(tid)) continue;
+        std::string comm = trim(read_file(task_dir + "/" + name + "/comm"));
+        if (comm.empty()) continue;
+        bool is_vcpu = false;
+        int vcpu_idx = -1;
+        std::vector<int> cpus;
+        if (rule.mode == "full") {
+            cpus = cpus_for_comm(comm, rule, is_vcpu, vcpu_idx);
+        } else {
+            // vcpu-only mode: pin vCPU threads only
+            cpus = cpus_for_comm(comm, rule, is_vcpu, vcpu_idx);
+            if (!is_vcpu) cpus.clear();
+        }
+        if (cpus.empty()) continue;
+        if (apply_affinity_to_tid(tid, cpus)) {
+            seen.insert(tid);
+            ++pinned_now;
+            if (is_vcpu) ++stats.pinned_vcpu; else ++stats.pinned_other;
+            if (emit) {
+                ev.begin_object();
+                ev.kv("tid", tid).kv("comm", comm).kv("vcpu", vcpu_idx);
+                ev.key("cpus").begin_array();
+                for (int c : cpus) ev.number(c);
+                ev.end_array();
+                ev.end_object();
+            }
+        } else {
+            if (errno != ESRCH) ++stats.failures;
+        }
+    }
+    if (emit && pinned_now > 0) {
+        ev.end_array();
+        ev.end_object();
+        events.write_line(ev);
+    }
+}
+
+void write_state(const std::string& path, const std::string& status,
+                 const JsonValue& plan, pid_t engine_pid, pid_t qemu_pid, int64_t started_at,
+                 const std::string& started_iso, const std::string& plan_file,
+                 int exit_code, int term_signal, int64_t stopped_at) {
+    if (path.empty()) return;
+    JsonWriter w;
+    w.begin_object();
+    w.kv("name", plan.find("name") ? plan.find("name")->as_string("macos") : std::string("macos"));
+    w.kv("profile", plan.find("profile") ? plan.find("profile")->as_string("") : std::string(""));
+    w.kv("status", status);
+    w.kv("engine_pid", static_cast<int64_t>(engine_pid));
+    w.kv("qemu_pid", static_cast<int64_t>(qemu_pid));
+    w.kv("pid", static_cast<int64_t>(qemu_pid));
+    w.kv("started_at", started_at);
+    w.kv("started_at_iso", started_iso);
+    if (stopped_at > 0) w.kv("stopped_at", stopped_at);
+    if (!plan_file.empty()) w.kv("plan_file", plan_file);
+    auto copy = [&](const char* key) {
+        if (const JsonValue* v = plan.find(key); v && v->is_string()) w.kv(key, v->as_string());
+    };
+    copy("qmp");
+    copy("vnc");
+    copy("cpu_arg");
+    if (const JsonValue* sp = plan.find("ssh_port"); sp && sp->is_int()) w.kv("ssh_port", sp->as_int());
+    if (const JsonValue* vc = plan.find("vcpus"); vc && vc->is_int()) w.kv("vcpus", vc->as_int());
+    if (const JsonValue* mm = plan.find("memory_mib"); mm && mm->is_int()) w.kv("memory_mib", mm->as_int());
+    if (const JsonValue* av = plan.find("argv"); av && av->is_array()) {
+        w.key("argv").begin_array();
+        for (const auto& e : av->as_array()) w.string(e.as_string(""));
+        w.end_array();
+    }
+    if (exit_code >= 0) w.kv("exit_code", exit_code);
+    if (term_signal >= 0) w.kv("term_signal", term_signal);
+    w.end_object();
+    std::string err;
+    write_file_atomic(path, w.take(), &err);
+}
+
+} // namespace
+
+int runner_cli(int argc, char** argv) {
+    Args a = parse_args(argc, argv, 2);
+    std::string plan_file = a.get("plan");
+    if (plan_file.empty()) {
+        std::fprintf(stderr, "usage: hayate-engine run --plan PLAN.json [--state FILE] [--events FILE] [--affinity auto|off]\n");
+        return 2;
+    }
+    bool ok = false;
+    std::string text = read_file(plan_file, &ok);
+    if (!ok) {
+        std::fprintf(stderr, "cannot read plan: %s\n", plan_file.c_str());
+        return 2;
+    }
+    JsonValue plan;
+    try {
+        plan = json_parse(text);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "invalid plan JSON: %s\n", e.what());
+        return 2;
+    }
+    const JsonValue* argv_v = plan.find("argv");
+    if (!argv_v || !argv_v->is_array() || argv_v->as_array().empty()) {
+        std::fprintf(stderr, "plan has no argv\n");
+        return 2;
+    }
+    std::vector<std::string> qargv;
+    for (const auto& e : argv_v->as_array()) qargv.push_back(e.as_string(""));
+    if (qargv.empty() || qargv[0].empty()) {
+        std::fprintf(stderr, "plan argv[0] is empty\n");
+        return 2;
+    }
+    std::string plan_dir = dirname_of(plan_file);
+    std::string state_file = a.get("state", plan_dir + "/vm-state.json");
+    std::string events_file = a.get("events", plan_dir + "/events.jsonl");
+    std::string qemu_log = a.get("qemu-log", plan_dir + "/qemu.log");
+    EventLog events{events_file};
+
+    std::string aff_mode = a.get("affinity", "auto");
+    AffinityRule rule;
+    if (aff_mode != "off") parse_affinity(plan, rule);
+
+    // Serialize starts with an advisory lock held for the lifetime of this
+    // supervisor. This closes the race where two presses of "start" check a
+    // stale/absent state file before either engine writes one.
+    const std::string lock_file = state_file + ".lock";
+    int lock_fd = ::open(lock_file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (lock_fd < 0) {
+        std::fprintf(stderr, "cannot open VM lock: %s\n", std::strerror(errno));
+        return 3;
+    }
+    if (::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        std::fprintf(stderr, "VM is already starting or running (lock %s busy)\n", lock_file.c_str());
+        ::close(lock_fd);
+        return 3;
+    }
+
+    // Refuse to start twice.
+    if (path_exists(state_file)) {
+        bool ok2 = false;
+        std::string st = read_file(state_file, &ok2);
+        if (ok2) {
+            try {
+                JsonValue sv = json_parse(st);
+                const JsonValue* pidv = sv.find("pid");
+                const JsonValue* stv = sv.find("status");
+                if (pidv && pidv->is_int() && pidv->as_int() > 0 && (!stv || stv->as_string("") != "stopped")) {
+                    pid_t old = static_cast<pid_t>(pidv->as_int());
+                    if (::kill(old, 0) == 0 || errno == EPERM) {
+                        std::fprintf(stderr, "VM is already running (pid %lld, status %s)\n", static_cast<long long>(old),
+                                     stv ? stv->as_string("").c_str() : "?");
+                        return 3;
+                    }
+                }
+            } catch (...) {
+            }
+        }
+    }
+    std::string qmp;
+    if (const JsonValue* q = plan.find("qmp"); q && q->is_string()) qmp = q->as_string();
+    if (!qmp.empty()) ::unlink(qmp.c_str());
+
+    // Open log for the child's stderr/stdout.
+    int log_fd = ::open(qemu_log.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (log_fd < 0) {
+        std::fprintf(stderr, "cannot open QEMU log %s: %s\n", qemu_log.c_str(), std::strerror(errno));
+        return 1;
+    }
+
+    for (auto& arg : qargv) {
+        if (arg != "isa-applesmc,osk=${WSM_OSK}") continue;
+        const char* value = std::getenv("WSM_OSK");
+        if (!value || std::strlen(value) != 64 || std::strchr(value, ',')) {
+            std::fprintf(stderr, "Set WSM_OSK to your own 64-byte OSK before launching QEMU (also in the daemon environment for start)\n");
+            ::close(log_fd);
+            return 2;
+        }
+        arg = std::string("isa-applesmc,osk=") + value;
+    }
+    std::vector<char*> cargv;
+    cargv.reserve(qargv.size() + 1);
+    for (auto& s : qargv) cargv.push_back(s.data());
+    cargv.push_back(nullptr);
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        std::fprintf(stderr, "fork failed: %s\n", std::strerror(errno));
+        ::close(log_fd);
+        return 1;
+    }
+    if (pid == 0) {
+        ::setsid();
+        int devnull = ::open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDIN_FILENO);
+            if (devnull > 2) ::close(devnull);
+        }
+        ::dup2(log_fd, STDOUT_FILENO);
+        ::dup2(log_fd, STDERR_FILENO);
+        if (log_fd > 2) ::close(log_fd);
+        if (::chdir(plan_dir.c_str()) != 0) { /* keep cwd */ }
+        // Reset signal dispositions to default in the child.
+        ::signal(SIGTERM, SIG_DFL);
+        ::signal(SIGINT, SIG_DFL);
+        ::signal(SIGHUP, SIG_DFL);
+        ::execvp(cargv[0], cargv.data());
+        std::fprintf(stderr, "hayate-engine: exec %s failed: %s\n", cargv[0], std::strerror(errno));
+        _exit(127);
+    }
+    ::close(log_fd);
+
+    struct sigaction sa {};
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    ::sigaction(SIGTERM, &sa, nullptr);
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::sigaction(SIGHUP, &sa, nullptr);
+    ::signal(SIGPIPE, SIG_IGN);
+
+    int64_t started_at = unix_time_now();
+    std::string started_iso = iso_time_now();
+    write_state(state_file, "starting", plan, ::getpid(), pid, started_at, started_iso, plan_file, -1, -1, 0);
+    {
+        JsonWriter ev;
+        ev.begin_object();
+        ev.kv("ts", started_at);
+        ev.kv("event", "started");
+        ev.kv("pid", static_cast<int64_t>(pid));
+        ev.kv("plan", plan_file);
+        ev.key("argv").begin_array();
+        for (const auto& arg : argv_v->as_array()) ev.string(arg.as_string(""));
+        ev.end_array();
+        ev.end_object();
+        events.write_line(ev);
+    }
+
+    std::set<int> seen;
+    PinStats stats;
+    bool term_sent = false;
+    auto term_time = std::chrono::steady_clock::now();
+    auto start_time = std::chrono::steady_clock::now();
+    auto next_scan = start_time + std::chrono::milliseconds(30);
+    int status = 0;
+    bool exited = false;
+    bool marked_running = false;
+    const bool vcpu_only_mode = (rule.mode != "full");
+    const int expected_vcpus = static_cast<int>(rule.vcpu.size());
+
+    while (!exited) {
+        pid_t wr = ::waitpid(pid, &status, WNOHANG);
+        if (wr == pid) {
+            exited = true;
+            break;
+        }
+        if (wr < 0 && errno != EINTR) {
+            exited = true;
+            status = 0;
+            break;
+        }
+        auto now = std::chrono::steady_clock::now();
+        const bool all_vcpus_pinned = vcpu_only_mode && expected_vcpus > 0 && stats.pinned_vcpu >= expected_vcpus;
+        if (aff_mode != "off" && !all_vcpus_pinned && now >= next_scan) {
+            scan_and_pin(pid, rule, seen, stats, events, true);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
+            if (rule.mode == "full") {
+                next_scan = now + (elapsed_ms < 3000 ? std::chrono::milliseconds(100) : std::chrono::milliseconds(1000));
+            } else {
+                next_scan = now + (elapsed_ms < 3000 ? std::chrono::milliseconds(100) : std::chrono::milliseconds(500));
+            }
+        }
+        if (!marked_running && !term_sent) {
+            const bool vcpus_ready = (stats.pinned_vcpu > 0);
+            const bool qmp_ready = (!qmp.empty() && path_exists(qmp));
+            if (vcpus_ready || qmp_ready) {
+                marked_running = true;
+                write_state(state_file, "running", plan, ::getpid(), pid, started_at, started_iso, plan_file, -1, -1, 0);
+                JsonWriter ev;
+                ev.begin_object();
+                ev.kv("ts", unix_time_now());
+                ev.kv("event", "running");
+                ev.kv("pid", static_cast<int64_t>(pid));
+                ev.kv("pinned_vcpu_threads", stats.pinned_vcpu);
+                ev.kv("qmp_ready", qmp_ready);
+                ev.end_object();
+                events.write_line(ev);
+            }
+        }
+        if (g_stop_signal != 0) {
+            if (!term_sent) {
+                term_sent = true;
+                term_time = now;
+                ::kill(pid, SIGTERM);
+                JsonWriter ev;
+                ev.begin_object();
+                ev.kv("ts", unix_time_now());
+                ev.kv("event", "signal");
+                ev.kv("signal", static_cast<int>(g_stop_signal));
+                ev.end_object();
+                events.write_line(ev);
+                write_state(state_file, "stopping", plan, ::getpid(), pid, started_at, started_iso, plan_file, -1, -1, 0);
+            } else if (std::chrono::duration_cast<std::chrono::seconds>(now - term_time).count() >= 10) {
+                ::kill(pid, SIGKILL);
+            }
+        }
+        ::usleep(40 * 1000);
+    }
+    // Reap if waitpid in loop broke weirdly.
+    if (!exited) {
+        ::waitpid(pid, &status, 0);
+    }
+    if (aff_mode != "off" && !rule.vcpu.empty() && stats.pinned_vcpu == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+        // exec failed, nothing to do
+    }
+
+    int exit_code = -1;
+    int term_sig = -1;
+    if (WIFEXITED(status)) exit_code = WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) term_sig = WTERMSIG(status);
+    bool normal_stop = (exit_code == 0) || (term_sent && term_sig == SIGTERM) || (term_sent && term_sig == SIGKILL);
+    std::string final_status = normal_stop ? "stopped" : "crashed";
+    if (exit_code == 127 && !term_sent) final_status = "crashed";
+    int64_t stopped_at = unix_time_now();
+    write_state(state_file, final_status, plan, ::getpid(), pid, started_at, started_iso, plan_file, exit_code, term_sig, stopped_at);
+    {
+        JsonWriter ev;
+        ev.begin_object();
+        ev.kv("ts", stopped_at);
+        ev.kv("event", "exited");
+        ev.kv("status", final_status);
+        ev.kv("exit_code", exit_code);
+        ev.kv("term_signal", term_sig);
+        ev.kv("pinned_vcpu_threads", stats.pinned_vcpu);
+        ev.kv("pinned_other_threads", stats.pinned_other);
+        ev.end_object();
+        events.write_line(ev);
+    }
+    if (!qmp.empty()) ::unlink(qmp.c_str());
+    if (normal_stop) return 0;
+    if (exit_code >= 0 && exit_code != 0) return exit_code;
+    if (term_sig > 0) return 128 + term_sig;
+    return 1;
+}
+
+} // namespace hayate

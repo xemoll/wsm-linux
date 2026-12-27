@@ -1,0 +1,19 @@
+[package]
+name = "hayated"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "hayated -- background VM supervisor daemon for Hayate"
+
+[[bin]]
+name = "hayated"
+path = "src/main.rs"
+
+[dependencies]
+hayate-proto.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+libc.workspace = true

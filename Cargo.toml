@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hayate-proto",
+    "crates/hayate-input",
+    "crates/hayate-setup",
+    "crates/hayate-share",
+    "crates/hayate-cli",
+    "crates/hayated",
+    "crates/hayate-tui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+hayate-proto = { path = "crates/hayate-proto" }
+hayate-input = { path = "crates/hayate-input" }
+hayate-setup = { path = "crates/hayate-setup" }
+hayate-share = { path = "crates/hayate-share" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+anyhow = "1"
+libc = "0.2"
+sha2 = "0.10"
+rand = "0.8"
+num-bigint = "0.4"
+num-traits = "0.2"
+fatfs = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "signal", "sync", "time", "process"] }
+axum = "0.7"
+percent-encoding = "2"
+httpdate = "1"
+base64 = "0.22"
+tokio-util = { version = "0.7", features = ["io"] }
+ratatui = "0.29"
+crossterm = "0.28"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

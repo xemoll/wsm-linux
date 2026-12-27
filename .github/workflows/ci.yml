@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    name: C++23 engine (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        compiler: [g++, clang++]
+    env:
+      CXX: ${{ matrix.compiler }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release -DHAYATE_NATIVE=OFF
+      - name: Build
+        run: cmake --build engine/build -j "$(nproc)"
+      - name: Test
+        run: ctest --test-dir engine/build --output-on-failure
+
+  rust:
+    name: Rust workspace
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Generated keyboard tables
+        run: python3 scripts/gen-rust-data.py --check
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --all-targets --locked
+      - name: Release build
+        run: make dist
+      - name: Exercise CLI, supervisor and daemon
+        run: bash scripts/e2e.sh
+      - name: Check release archives and installation
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          mkdir -p "$RUNNER_TEMP/source" "$RUNNER_TEMP/bin-test"
+          tar -xzf dist/wsm-linux-*-x86_64-linux.tar.gz -C "$RUNNER_TEMP/bin-test" --strip-components=1
+          "$RUNNER_TEMP/bin-test/wsm-linux" --version
+          archive=$(awk 'NR == 1 { print $2 }' dist/SHA256SUMS)
+          tar -xzf "dist/$archive" -C "$RUNNER_TEMP/source" --strip-components=1
+          cmake -S "$RUNNER_TEMP/source/engine" -B "$RUNNER_TEMP/check-engine" -DHAYATE_NATIVE=OFF
+          cargo metadata --locked --no-deps --manifest-path "$RUNNER_TEMP/source/Cargo.toml" --format-version 1 >/dev/null
+          make install DESTDIR="$RUNNER_TEMP/install" PREFIX=/usr
+          "$RUNNER_TEMP/install/usr/bin/hayate" --version

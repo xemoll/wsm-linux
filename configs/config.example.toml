@@ -1,0 +1,77 @@
+# Hayate (疾風) — example configuration.
+# Install to:  ${XDG_CONFIG_HOME:-~/.config}/hayate/config.toml   (`hayate config init`)
+# Every key is optional; the values below are the built-in defaults.
+# CLI flags override this file; environment variables are listed in README.md.
+
+# CPU topology profile:
+#   kaze    (wind)     — balanced: all cores, SMT threads for emulation (default)
+#   hayate  (gale)     — maximum: pin every vCPU + iothread to distinct host threads
+#   shizuku (drizzle)  — small: fewer vCPUs, 4 GiB guest, gentle on a busy desktop
+profile = "kaze"
+
+# 0 = automatic (profile / host dependent).
+cpus = 0
+memory_mib = 0
+
+# Graphics: vmware-svga (recommended, works with macOS drivers), std, none.
+# NVIDIA GPUs cannot accelerate macOS; see docs/SETUP-MACOS.md.
+gpu = "vmware-svga"
+# Display resolution (WxH, e.g. 1920x1080). Applied directly via EDID/xres/yres when gpu = "std".
+resolution = "1920x1080"
+
+# VNC listener. "127.0.0.1:0" picks a free port; "" disables the display.
+vnc = "127.0.0.1:0"
+
+# Host port forwarded to guest port 22.
+ssh_port = 2222
+
+# Audio: -1 = auto (on if the host has a sound device), 0 = off, 1 = on.
+audio = -1
+# Host audio backend: auto | pipewire | pa | alsa | none.
+audio_backend = "auto"
+# Guest audio device: usb-audio (native macOS speaker + mic), hda, or both.
+audio_device = "usb-audio"
+# Display frontend: vnc (headless), gtk (native window), or sdl.
+display = "vnc"
+# Optional QEMU keymap (-k LAYOUT), e.g. "en-us" or "ru" ("" = auto).
+keymap = ""
+# Pointing device mode: both (seamless cursor + scroll wheel), tablet (absolute), or mouse (relative).
+mouse = "tablet"
+# 2 MiB hugepages: -1 = auto (use the pool if it is large enough), 0 = off, 1 = on.
+hugepages = -1
+
+# Disk cache: auto | none | writeback | unsafe.
+cache = "auto"
+# Async I/O: auto | io_uring | threads.
+aio = "auto"
+# Disk controller: sata | nvme | virtio.
+disk_bus = "sata"
+# CPU model: macos (Skylake-Client + macOS compatibility flags) | host.
+cpu_model = "macos"
+
+# Path to qemu-system-x86_64; "" searches PATH.
+qemu_bin = ""
+# Extra raw arguments appended to the QEMU command line.
+extra_args = []
+
+[ssh]
+# Account used inside the guest by `hayate ssh/apps/open/clipboard/screenshot`.
+user = "hayate"
+# Port inside the guest.
+port = 22
+# Private key for guest login; "" generates ~/.local/share/hayate/ssh/id_ed25519.
+identity = ""
+# Connection timeout (seconds) for guest helpers.
+connect_timeout_s = 5
+
+[share]
+# `hayate share` serves this folder over WebDAV to the guest at http://10.0.2.2:<port>.
+bind = "127.0.0.1"
+port = 8080
+# absolute folder to share; "" = <data-dir>/share
+root = ""
+read_only = false
+# Dedicated streaming app/file transfer port (guest: http://10.0.2.2:8088/).
+transfer_port = 8088
+# Directory for received/shared apps on the transfer server; "" = <data-dir>/transfer.
+transfer_dir = ""

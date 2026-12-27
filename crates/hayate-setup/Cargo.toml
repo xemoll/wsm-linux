@@ -1,0 +1,15 @@
+[package]
+name = "hayate-setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "macOS recovery image downloader (macrecovery port), OpenCore/OVMF assets and EFI image builder"
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+sha2.workspace = true
+rand.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+fatfs.workspace = true

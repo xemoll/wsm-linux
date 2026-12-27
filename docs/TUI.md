@@ -1,0 +1,371 @@
+# wsm-linux TUI
+
+`hayate-tui` is a keyboard-driven terminal dashboard for local macOS VMs on
+Linux/KVM. It refreshes VM state in the background, streams activity into
+history buffers, and dispatches actions through the same `hayate` CLI or
+direct engine invocation used elsewhere.
+
+Run it with:
+
+```sh
+wsm-linux tui
+# or
+cargo run -p hayate-tui
+```
+
+## 1. Layout
+
+`hayate-tui --help` and `--version` work without a terminal. The dashboard
+itself requires interactive stdin and stdout: when run from a pipe or script it
+exits with a clear error and points at the `hayate` CLI instead of panicking.
+
+The layout needs at least **60×16** cells. Smaller terminals show a centered
+`Terminal too small` hint with the required and current size, then redraw the
+full dashboard as soon as the window grows. Resizing the terminal triggers an
+automatic redraw. `SIGINT`, `SIGTERM` and `SIGHUP` (and closing the terminal
+window) restore terminal attributes and leave the alternate screen cleanly; a
+watchdog thread guarantees this even if the input backend is blocked on a
+vanished TTY.
+
+```
+┌ wsm-linux · 3 VMs · host: jitter 92 (A) · 41 GiB free · paused ┐
+│ [1 VMs] [2 Monitor] [3 Events] [4 Logs] [5 Share] [6 Help] ...  │
+├───────────────────────────────┬─────────────────────────────────┤
+│  VMs 3/3                      │  Details                        │
+│  ● macos      running  4 vCPU │  macos · running                │
+│  ◌ sonoma     starting 4 vCPU │  profile  hayate                │
+│  ○ sequoia    stopped  2 vCPU │  ssh      127.0.0.1:2223        │
+│                               │  ...                            │
+├───────────────────────────────┴─────────────────────────────────┤
+│ : palette · / search · ? help · q quit                          │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+The top header carries the host summary, VM count, active tab bar, paused
+badge, and active search/filter/sort badges. The footer shows transient
+messages for six seconds, then falls back to context-sensitive hints.
+
+## 2. Tabs
+
+| # | tab | purpose |
+|---|-----|---------|
+| 1 | VMs | VM list, details, start/stop/clone/delete/view/ssh |
+| 2 | Monitor | host and selected-VM metric history, sparklines, bars |
+| 3 | Events | lifecycle/event log across VMs with scope toggle |
+| 4 | Logs | tail of serial, QEMU, runner or events files |
+| 5 | Share | files exported to the guest, sizes and ages |
+| 6 | Help | shortcut reference and keybinding guide |
+
+`Tab` and `Shift-Tab` cycle forward and backward; digits jump directly.
+Opening Help remembers the previous tab so closing Help returns there.
+
+## 3. Global keys
+
+These work on every tab unless a text input or modal dialog is open.
+
+| key | action |
+|-----|--------|
+| `1`–`6` | jump to tab |
+| `Tab` / `Shift-Tab` | cycle tabs |
+| `?` | toggle Help |
+| `:` | open command palette |
+| `/` | open search |
+| `f` | cycle filter: all → running → stopped → problems |
+| `o` | cycle sort: name → status → memory |
+| `Space` | pause / resume auto-refresh |
+| `r` | refresh now and show a status message |
+| `e` | jump to Events |
+| `m` | jump to Monitor |
+| `l` | jump to Logs tab, serial log of selected VM |
+| `s` | start selected VM |
+| `x` | stop selected VM (SIGTERM) |
+| `K` | kill selected VM (SIGKILL, confirmation) |
+| `c` | clone selected VM (name prompt) |
+| `d` | delete selected VM (confirmation) |
+| `v` | open VNC viewer |
+| `p` | open SSH session |
+| `q` / `Ctrl-C` | quit |
+| `Esc` | close overlay, clear search, or leave Help |
+
+While an overlay is active, global shortcuts are suppressed so typing `q`
+into a clone name does not quit the application. `Ctrl-C` remains an escape
+hatch except while editing text where it is ignored like other control keys.
+
+## 4. VMs tab
+
+### Navigation
+
+| key | action |
+|-----|--------|
+| `j` / `Down` | select next VM (wraps) |
+| `k` / `Up` | select previous VM (wraps) |
+| `g` / `Home` | first VM |
+| `G` / `End` | last VM |
+| `PageDown` / `PageUp` | move ten VM rows |
+| `Enter` or `s` | start selected VM |
+| `l` | open serial log for selected VM |
+| `r` | refresh now |
+
+Selection is kept by VM name across refreshes, so background reloads do not
+move the highlight. When a filter hides the highlighted VM, the cursor is
+clamped to the nearest visible row.
+
+### Details pane
+
+The right pane shows metadata from `vm-state.json` plus plan hints parsed
+from `plan.json`: profile, vCPUs, memory, SSH port, VNC address, QMP socket,
+engine and QEMU PIDs, liveness, start time, exit code and signal. When a VM
+is running, live metrics from `/proc/<qemu-pid>` are displayed with RSS and
+CPU trends. When `plan.json` is missing, a hint explains how to boot it once
+with `wsm-linux up <vm>` to create the plan.
+
+### Starting and stopping
+
+Starting validates the VM name and requires an existing `plan.json`. If an
+engine or QEMU process from the state file is still alive, the TUI refuses
+with `already running`. Otherwise it spawns:
+
+```
+hayate-engine run --plan <vm-dir>/plan.json \
+                  --state <vm-dir>/vm-state.json \
+                  --events <vm-dir>/events.jsonl
+```
+
+with stdout/stderr appended to `<vm-dir>/runner.log`, in a new session
+(`setsid`) so closing the TUI does not deliver SIGHUP to the VM.
+
+`x` sends SIGTERM to the engine and QEMU PIDs from the state file; `K` asks
+for confirmation and sends SIGKILL. A missing state file is reported as
+`no state for <vm>` rather than an error.
+
+### Cloning
+
+`c` opens an input dialog prefilled with `<name>-copy`. On submit wsm-linux:
+
+1. Validates source and destination names.
+2. Refuses if the destination exists or the source is running.
+3. Picks a free SSH port as `max(existing ssh_port) + 1`, wrapping to 2222.
+4. Rewrites `plan.json`: VM name, QMP socket, VNC port (reset to
+   `127.0.0.1:0`), hostfwd port, and absolute paths pointing at the new VM
+   directory.
+5. Copies disk images (`*.qcow2`, `*.img`, `*.raw`, `*.iso`) using
+   `cp --reflink=auto --sparse=always` when available, falling back to a
+   regular copy. Other files are ignored; if no disk was copied it errors.
+
+The new VM is selected automatically.
+
+### Deleting
+
+`d` asks for confirmation, then refuses if the VM is running, removes the VM
+directory recursively, and reports how many bytes were freed.
+
+### Viewing and SSH
+
+`v` runs `wsm-linux view <vm>` (which discovers a VNC viewer),
+`p` runs `wsm-linux ssh <vm>`. The configured `HAYATE_BIN` overrides the
+`hayate` binary path; otherwise a sibling of the TUI executable or `hayate`
+on `PATH` is used. Spawned processes are detached from the TUI session.
+
+## 5. Monitor tab
+
+The top pane summarizes the latest host snapshot: jitter score and grade,
+memory used/free with a bar, KSM status, hugepage pool, load average, transfer
+file count, and a sparkline of memory-used history.
+
+The bottom pane focuses on the selected VM: name, status, vCPU count, memory,
+uptime, RSS sparkline with current MiB, CPU-percent sparkline and bar (percent
+of total vCPU capacity), peak and latest core usage, sample count, and live
+`/proc` details (threads, total CPU seconds, virtual size).
+
+Samples are pushed every refresh tick (one second) with a capacity of 120
+samples (two minutes of history). Host probes run every five seconds to avoid
+perturbing the system they measure.
+
+When nothing has been sampled yet (for example in tests or immediately after
+startup), the panes show a short "waiting for samples" hint rather than an
+empty plot.
+
+## 6. Events tab
+
+Events come from each VM's `events.jsonl`, one JSON object per line. wsm-linux
+summarizes common fields into a compact detail column:
+
+```
+12:04:31  macos    started   ...
+12:04:44  macos    running   ...
+12:31:02  macos    exited    code=0
+```
+
+Colours: `started` cyan, `running` green, clean `exited` green, non-zero
+exit or `crashed` red, `signal` yellow, `affinity` muted, unknown raw records
+dim.
+
+| key | action |
+|-----|--------|
+| `j` / `k` / arrows | scroll one line |
+| `PageUp` / `PageDown` | scroll fifteen lines |
+| `g` / `Home` | top |
+| `G` / `End` | bottom |
+| `a` | toggle scope: selected VM ↔ all VMs |
+
+Search (`/`) filters events across VM, event name and detail text. New events
+appear live; if the view was at the bottom it keeps following, otherwise the
+scroll offset is preserved.
+
+## 7. Logs tab
+
+Four log kinds are available in a cycle:
+
+| kind | file in VM directory |
+|------|----------------------|
+| `serial` | `serial.log` |
+| `qemu` | `qemu.log` |
+| `runner` | `runner.log` |
+| `events` | `events.jsonl` |
+
+| key | action |
+|-----|--------|
+| `j` / `k` / arrows | scroll |
+| `PageUp` / `PageDown` | page |
+| `g` / `G` | top / bottom |
+| `]` or `t` | next log kind |
+| `[` | previous log kind |
+
+The viewer reads at most 400 tail lines and bounds reads to a 512 KiB tail
+window for huge files. Lines are numbered and coloured by keywords: `error`,
+`fatal`, `panic`, `failed`, `traceback` red; `warn` yellow; `ready`,
+`started`, `boot` green. Switching log kind resets to follow mode; navigating
+to the bottom re-enables live tail automatically.
+
+## 8. Share tab
+
+Lists regular files in the shared export directory sorted by modified time,
+with human-readable size and age (`3m ago`, `2h ago`, `4d ago`). `j`/`k`,
+arrows, `g`/`G`, Home/End move the selection. Missing directory is shown as
+empty rather than an error.
+
+## 9. Help tab
+
+Displays the key reference from `hayate_input::shortcuts::TUI_KEYS` plus
+tab summaries and shortcut categories. `j`/`k`, arrows, PageUp/PageDown and
+Home/End scroll. `?` or `Esc` returns to the tab you came from.
+
+## 10. Search and filtering
+
+`/` opens the search prompt prefilled with the current query. Enter applies
+it; Esc clears search and closes the prompt in one go. Search matches VM
+names, status, profile and (on the Events tab) event details.
+
+The VMs tab shows `visible/total` in its title. Filters:
+
+- `all` — every VM.
+- `running` — status `running`.
+- `stopped` — `stopped`, `stale`, or `crashed` without a live process.
+- `problems` — `crashed`, `stale`, or a running VM whose QEMU process is
+  dead.
+
+Sort modes: name (case-insensitive), status (problems first, then starting,
+running, stopped), and memory (largest first, ties by name).
+
+## 11. Input line editing
+
+Every text prompt (search and clone) uses a shared line editor:
+
+| key | action |
+|-----|--------|
+| printable character | insert at cursor |
+| `Left` / `Right` | move cursor |
+| `Ctrl+Left` / `Alt+Left` | previous word |
+| `Ctrl+Right` / `Alt+Right` | next word |
+| `Home` / `Ctrl-A` | start of line |
+| `End` / `Ctrl-E` | end of line |
+| `Backspace` | delete before cursor |
+| `Delete` | delete under cursor |
+| `Ctrl-U` | kill to start |
+| `Ctrl-K` | kill to end |
+| `Ctrl-W` | kill previous word |
+
+The rendered line shows a `▏` caret at the cursor position. `Enter` submits;
+`Esc` cancels and no action is performed. Global shortcuts do not fire while
+typing.
+
+## 12. Command palette
+
+Press `:` to open the palette. Type to filter 19 built-in commands, use
+`Up`/`Down` to choose, `Tab` to complete the selected suggestion, and `Enter`
+to execute:
+
+```
+start      stop       kill       refresh    pause
+resume     view       ssh        logs       events
+monitor    share      help       vms        filter
+sort       search     clone      delete     quit
+```
+
+`quit` sets the quit flag; `pause`/`resume` toggle auto-refresh; `clone` and
+`delete` ask for the selected VM. Unknown commands produce a red error
+message in the footer instead of crashing or closing the palette silently.
+
+## 13. Confirmations
+
+Destructive actions (`K` SIGKILL, `d` delete) open a centered confirmation
+dialog naming the VM and action. `y`/`Y`/`Enter` confirms; `n`/`N`/`Esc`
+cancels and reports `cancelled`. Any other key leaves the dialog open so a
+stray keystroke cannot accidentally kill a guest.
+
+## 14. Refresh model
+
+- The event loop polls crossterm every 200 ms and only reacts to key press
+  events; key releases and repeats (other than normal OS repeat presses) are
+  ignored. Idle polls do not redraw the screen. Input, resizing, new data
+  and expiring messages trigger a redraw.
+- Auto-refresh runs at most once per second (`AUTO_REFRESH_SECS`).
+- Host-level probes (latency, memopt, transfer folder count) run every five
+  seconds (`HOST_REFRESH_SECS`) in the background, one batch at a time.
+  The first frame and keyboard input do not wait for the engine.
+- Manual `r` refreshes VM and tab data immediately; host probes remain rate-limited.
+- `Space` pauses auto-refresh without closing the UI; the header shows a
+  `paused` badge.
+- Tests use `App::without_host_probes`, which skips latency/memopt probes and
+  runs against a temporary directory so no host state is touched.
+
+## 15. Module structure
+
+```
+crates/hayate-tui/src/
+  main.rs      terminal setup, event loop
+  app.rs       App state, key dispatch, actions, tests
+  model.rs     tabs, filters, commands, palette, visibility
+  input.rs     InputLine and Scroll primitives
+  charts.rs    sparklines, bars, human units, history buffers
+  data.rs      paths, host snapshots, events, logs, share, plans
+  actions.rs   start/stop/delete/clone/view/ssh side effects
+  theme.rs     colours and reusable styles
+  ui/
+    mod.rs     frame layout, header, footer
+    vms.rs     VM list and details
+    monitor.rs host and VM history panes
+    events.rs  event table
+    logs.rs    numbered log viewer
+    share.rs   shared files
+    help.rs    keyboard reference
+    overlays.rs confirm, input, palette dialogs
+```
+
+Every module carries unit tests. Run them with `cargo test -p hayate-tui`
+(105 unit tests, 5 render tests and 3 binary process tests at the time of
+writing). No test spawns a real VM or requires a controlling terminal.
+
+## 16. Design notes
+
+- Reducers are separated from rendering: `handle_key` mutates plain state
+  and returns nothing, which makes keyboard behaviour straightforward to
+  test by constructing `App::without_host_probes`.
+- Overlays form a stack-free state machine (`Overlay::None`, `Confirm`,
+  `Input`, `Palette`); each consumes keys exclusively until closed.
+- Selection is tracked by VM name, never by index alone, because the VM list
+  can shrink during background refreshes.
+- All file reads for logs and events are bounded so a runaway 10 GiB log
+  cannot freeze the terminal.
+- The UI never panics on missing files, invalid JSON or disappeared VMs; it
+  surfaces a short message in the footer.
