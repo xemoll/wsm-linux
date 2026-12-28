@@ -22,6 +22,29 @@ pub const MIN_WIDTH: u16 = 60;
 /// Smallest terminal height that can show header, body and footer.
 pub const MIN_HEIGHT: u16 = 16;
 
+pub fn resize(app: &mut App, width: u16, height: u16) {
+    if width < MIN_WIDTH || height < MIN_HEIGHT {
+        return;
+    }
+    let rows = usize::from(height - 4 - 1 - 2);
+    app.vm_page = rows;
+    app.share_page = rows - 4;
+    app.event_scroll.set_tail(app.event_scroll.len(), rows);
+    app.log_scroll.set_tail(app.log_lines.len(), rows - 3);
+    app.help_scroll
+        .set_bounds(help::body().line_count(width - 2), rows - 3);
+}
+
+fn list_window(selected: usize, total: usize, area: Rect) -> (usize, usize) {
+    let rows = usize::from(area.height.saturating_sub(2)).max(1);
+    (
+        selected
+            .saturating_sub(rows / 2)
+            .min(total.saturating_sub(rows)),
+        rows,
+    )
+}
+
 /// Draw the full dashboard for the current state.
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
@@ -97,18 +120,18 @@ fn render_header(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
         ),
         Span::raw(format!("— {} VM(s)", app.vms.len())),
     ];
-    if !app.host_summary.is_empty() {
-        top.push(Span::styled(
-            format!(" · {}", app.host_summary),
-            Style::default().fg(theme::GOOD),
-        ));
-    }
     if app.paused {
         top.push(Span::styled(
             " · ⏸ PAUSED",
             Style::default()
                 .fg(theme::WARN)
                 .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if !app.host_summary.is_empty() {
+        top.push(Span::styled(
+            format!(" · {}", app.host_summary),
+            Style::default().fg(theme::GOOD),
         ));
     }
 
@@ -121,9 +144,9 @@ fn render_header(frame: &mut Frame, app: &App, area: ratatui::layout::Rect) {
         ));
         tabs.push(Span::raw(" "));
     }
-    if !app.search.is_empty() {
+    if !app.search_text().is_empty() {
         tabs.push(Span::styled(
-            format!(" /{}/ ", app.search),
+            format!(" /{}/ ", app.search_text()),
             Style::default().fg(Color::Magenta),
         ));
     }
@@ -178,9 +201,9 @@ pub fn default_footer(app: &App) -> Line<'static> {
             " ↑↓ select · V desktop · A apps · S shutdown · ? help · q quit · P/R pause/resume · / search"
         }
         Tab::Monitor => " m monitor · 1 VMs · 2 Monitor · 3 Events · 4 Logs · 5 Share · 6 Help · : command",
-        Tab::Events => " ↑↓ scroll · PgUp/PgDn page · a scope (selected/all) · e events · ? help · q quit",
+        Tab::Events => " ↑↓ scroll · a scope · / search events · ? help · q quit",
         Tab::Logs => " ↑↓ scroll · [ ] cycle log · g/G top/end · l serial · ? help · q quit",
-        Tab::Share => " ↑↓ select · 5 Share · r refresh · : command · ? help · q quit",
+        Tab::Share => " ↑↓ select · / search files · r refresh · ? help · q quit",
         Tab::Help => " ↑↓ scroll · PgUp/PgDn page · ? close help · q quit",
     };
     Line::from(Span::styled(format!(" {text}"), theme::dim()))

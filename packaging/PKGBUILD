@@ -1,16 +1,18 @@
 # Maintainer: Hayate contributors
 # Build the source archive first:
-#   make dist && cp dist/wsm-linux-$pkgver.tar.gz packaging/
+#   make dist && cp dist/wsm-linux-0.1.0.tar.gz packaging/
 # then:  cd packaging && WSM_SOURCE_SHA256=$(awk 'NR == 1 {print $1}' ../dist/SHA256SUMS) makepkg -si
 pkgname=wsm-linux
 pkgver=0.1.0
-pkgrel=1
-pkgdesc="macOS guests on Linux/KVM at wind speed: C++23 QEMU supervisor + Rust CLI/daemon/TUI"
+pkgrel=2
+pkgdesc="Manage macOS virtual machines on Linux with QEMU/KVM and a terminal dashboard"
+url="https://github.com/xemoll/wsm-linux"
 arch=('x86_64')
 license=('Apache-2.0')
 depends=('qemu-full' 'curl' 'openssh')
 optdepends=(
   'dmg2img: convert the Apple recovery DMG to BaseSystem.img'
+  'tigervnc: open the VM display with wsm-linux view'
   'edk2-ovmf: alternative OVMF firmware'
   'systemd: hayated.service user unit'
 )
@@ -23,14 +25,14 @@ conflicts=('hayate')
 build() {
   cd "wsm-linux-$pkgver"
   cmake -S engine -B engine/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DHAYATE_NATIVE=OFF
-  cmake --build engine/build
-  cargo build --release --locked --workspace
+  cmake --build engine/build -j "${JOBS:-1}"
+  CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-${JOBS:-1}}" cargo build --release --locked --workspace
 }
 
 check() {
   cd "wsm-linux-$pkgver"
   ctest --test-dir engine/build --output-on-failure
-  cargo test --workspace --locked
+  CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-${JOBS:-1}}" RUST_TEST_THREADS="${RUST_TEST_THREADS:-${JOBS:-1}}" cargo test --workspace --locked
 }
 
 package() {
@@ -46,5 +48,5 @@ package() {
   install -Dm0644 configs/90-hayate-hugepages.conf "$pkgdir/usr/share/hayate/90-hayate-hugepages.conf"
   sed -i 's|/usr/local/bin/hayated|/usr/bin/hayated|' "$pkgdir/usr/lib/systemd/user/hayated.service"
   install -Dm0644 -t "$pkgdir/usr/share/doc/hayate" LICENSE NOTICE README.md
-  install -Dm0644 -t "$pkgdir/usr/share/doc/hayate" docs/*.md
+  install -Dm0644 -t "$pkgdir/usr/share/doc/hayate/docs" docs/*.md
 }

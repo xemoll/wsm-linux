@@ -4,13 +4,17 @@
 //! split into pure helpers that the unit tests exercise directly.
 
 use crate::charts::HostSample;
-use crate::model::{EventScope, LogKind};
+use crate::model::{compare_names, EventScope, LogKind};
 use hayate_proto::engine;
 use hayate_proto::state::{self, VmSummary};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Maximum lines shown for logs/events by default.
 pub const DEFAULT_TAIL_LINES: usize = 400;
@@ -81,7 +85,7 @@ impl HostSnapshot {
                 if self.ksm_running { "on" } else { "off" }
             ));
         }
-        parts.push(format!("Xfer :8088 ({} files)", self.xfer_files));
+        parts.push(format!("Transfer: {} files", self.xfer_files));
         parts.join(" · ")
     }
 
@@ -135,30 +139,21 @@ pub fn count_transfer_files(data_dir: &Path) -> usize {
     fs::read_dir(data_dir.join("transfer"))
         .map(|rd| {
             rd.flatten()
-                .filter(|e| e.metadata().map(|m| m.is_file()).unwrap_or(false))
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
                 .count()
         })
         .unwrap_or(0)
 }
 
 /// Collect the current host snapshot.
-///
-/// `latency` and `memopt` are independent engine commands, so they run in
-/// parallel; the worst-case wait is the slower of the two instead of their sum.
 pub fn host_snapshot(data_dir: &Path) -> HostSnapshot {
-    let (latency, memopt) = std::thread::scope(|scope| {
-        let latency = scope.spawn(|| engine::latency().ok());
-        let memopt = scope.spawn(|| engine::memopt(None).ok());
-        (
-            latency.join().unwrap_or(None),
-            memopt.join().unwrap_or(None),
-        )
-    });
-    HostSnapshot::from_values(
-        latency.as_ref(),
-        memopt.as_ref(),
-        count_transfer_files(data_dir),
-    )
+    host_snapshot_with_count(count_transfer_files(data_dir))
+}
+
+pub(crate) fn host_snapshot_with_count(files: usize) -> HostSnapshot {
+    let latency = engine::latency().ok();
+    let memopt = engine::memopt(None).ok();
+    HostSnapshot::from_values(latency.as_ref(), memopt.as_ref(), files)
 }
 
 /// One parsed line from a VM's `events.jsonl`.
@@ -271,6 +266,121 @@ pub fn read_tail(path: &Path, max_lines: usize) -> Result<Vec<String>, String> {
     hayate_proto::events::read_tail(file, path, max_lines, TAIL_READ_LIMIT)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    changed: (i64, i64),
+}
+
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = path.metadata().ok()?;
+    meta.is_file().then(|| FileStamp {
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.len(),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct VmCache {
+    entries: BTreeMap<PathBuf, ([Option<FileStamp>; 2], VmSummary)>,
+    initialized: bool,
+}
+
+impl VmCache {
+    pub fn scan(&mut self, root: &Path) -> Option<Vec<VmSummary>> {
+        let mut previous = std::mem::take(&mut self.entries);
+        let mut changed = !self.initialized;
+        self.initialized = true;
+        for dir in state::vm_dirs(root) {
+            let stamps = [
+                file_stamp(&dir.join("vm-state.json")),
+                file_stamp(&dir.join("plan.json")),
+            ];
+            let old = previous.remove(&dir);
+            let was_present = old.is_some();
+            if let Some(entry) = old.filter(|(saved, vm)| {
+                *saved == stamps
+                    && vm.state_present == stamps[0].is_some()
+                    && matches!(
+                        vm.stored_status.as_str(),
+                        "stopped" | "unstarted" | "crashed"
+                    )
+            }) {
+                self.entries.insert(dir, entry);
+            } else if let Some(vm) = state::summarize_vm(&dir) {
+                changed = true;
+                self.entries.insert(dir, (stamps, vm));
+            } else {
+                changed |= was_present;
+            }
+        }
+        (changed || !previous.is_empty())
+            .then(|| self.entries.values().map(|(_, vm)| vm.clone()).collect())
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct EventFiles(BTreeMap<String, FileStamp>);
+
+impl EventFiles {
+    pub fn scan(paths: &Paths) -> Self {
+        let mut files = BTreeMap::new();
+        for dir in state::vm_dirs(&paths.vms_dir) {
+            if let Some(stamp) = file_stamp(&dir.join("events.jsonl")) {
+                files.insert(
+                    dir.file_name().unwrap().to_string_lossy().into_owned(),
+                    stamp,
+                );
+            }
+        }
+        Self(files)
+    }
+
+    pub fn read(
+        &mut self,
+        paths: &Paths,
+        limit: usize,
+        previous: Option<(&Self, &[EventRecord])>,
+    ) -> Vec<EventRecord> {
+        fn order(event: &EventRecord) -> (i64, &str) {
+            (event.ts, &event.vm)
+        }
+        let mut out = Vec::new();
+        if let Some((old, rows)) = previous {
+            out.extend(
+                rows.iter()
+                    .filter(|row| self.0.get(&row.vm) == old.0.get(&row.vm))
+                    .cloned(),
+            );
+        }
+        self.0.retain(|name, stamp| {
+            if previous.is_some_and(|(old, _)| old.0.get(name) == Some(stamp)) {
+                return true;
+            }
+            let file = paths.vm_dir(name).join("events.jsonl");
+            let Ok(lines) = read_tail(&file, limit.max(50)) else {
+                return false;
+            };
+            out.extend(lines.iter().filter_map(|line| parse_event_line(name, line)));
+            out.sort_by(|left, right| order(left).cmp(&order(right)));
+            out.drain(..out.len().saturating_sub(limit));
+            true
+        });
+        if let Some((_, rows)) = previous {
+            if rows.len() == limit
+                && (out.len() < limit || out.first().map(order) < rows.first().map(order))
+            {
+                return self.read(paths, limit, None);
+            }
+        }
+        out
+    }
+}
+
 /// Load parsed events for one VM, or for every VM sorted by timestamp.
 pub fn load_events(
     paths: &Paths,
@@ -293,29 +403,7 @@ pub fn load_events(
                 }
             }
         }
-        EventScope::All => {
-            let Ok(rd) = fs::read_dir(&paths.vms_dir) else {
-                return out;
-            };
-            let per_vm = max_lines.max(50);
-            for entry in rd.flatten() {
-                let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
-                    continue;
-                };
-                let file = entry.path().join("events.jsonl");
-                if let Ok(lines) = read_tail(&file, per_vm) {
-                    for line in lines {
-                        if let Some(ev) = parse_event_line(&name, &line) {
-                            out.push(ev);
-                        }
-                    }
-                }
-            }
-            out.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.vm.cmp(&b.vm)));
-            if out.len() > max_lines {
-                out.drain(0..out.len() - max_lines);
-            }
-        }
+        EventScope::All => return EventFiles::scan(paths).read(paths, max_lines, None),
     }
     out
 }
@@ -353,6 +441,42 @@ pub struct ShareFile {
     pub modified: Option<SystemTime>,
 }
 
+pub(crate) struct ShareWatch {
+    events: fs::File,
+    started: Instant,
+}
+
+impl ShareWatch {
+    pub fn new(data_dir: &Path) -> Option<Self> {
+        let dir = data_dir.join("transfer");
+        let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        let events = unsafe { fs::File::from_raw_fd(fd) };
+        let mask = libc::IN_ONLYDIR
+            | libc::IN_ONESHOT
+            | libc::IN_CREATE
+            | libc::IN_DELETE
+            | libc::IN_MOVE
+            | libc::IN_MODIFY
+            | libc::IN_ATTRIB
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF;
+        let watch = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) };
+        (watch >= 0).then(|| Self {
+            events,
+            started: Instant::now(),
+        })
+    }
+
+    pub fn unchanged(&mut self) -> bool {
+        self.started.elapsed() < Duration::from_secs(30)
+            && matches!(self.events.read(&mut [0; 512]), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock)
+    }
+}
+
 /// List regular files in `<data_dir>/transfer`, sorted by name.
 pub fn list_share_files(data_dir: &Path) -> Vec<ShareFile> {
     let mut files: Vec<ShareFile> = Vec::new();
@@ -366,7 +490,7 @@ pub fn list_share_files(data_dir: &Path) -> Vec<ShareFile> {
         if !meta.is_file() {
             continue;
         }
-        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+        let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
         files.push(ShareFile {
@@ -375,7 +499,7 @@ pub fn list_share_files(data_dir: &Path) -> Vec<ShareFile> {
             modified: meta.modified().ok(),
         });
     }
-    files.sort_by_key(|f| (f.name.to_ascii_lowercase(), f.name.clone()));
+    files.sort_unstable_by(|left, right| compare_names(&left.name, &right.name));
     files
 }
 
@@ -517,7 +641,7 @@ mod tests {
         assert!(line.contains("jitter 91/100 (A)"));
         assert!(line.contains("RAM 8/16 GiB"));
         assert!(line.contains("HP 10/100"));
-        assert!(line.contains("Xfer :8088 (3 files)"));
+        assert!(line.contains("Transfer: 3 files"));
         let sample = snap.to_sample().unwrap();
         assert!((sample.used_ratio() - 0.5).abs() < 1e-9);
     }
@@ -525,7 +649,7 @@ mod tests {
     #[test]
     fn host_snapshot_empty_is_safe() {
         let snap = HostSnapshot::from_values(None, None, 0);
-        assert_eq!(snap.summary_line(), "Xfer :8088 (0 files)");
+        assert_eq!(snap.summary_line(), "Transfer: 0 files");
         assert!(snap.to_sample().is_none());
     }
 
@@ -622,6 +746,63 @@ mod tests {
     }
 
     #[test]
+    fn incremental_events_match_a_fresh_merge_after_append_rotation_and_removal() {
+        let root = temp_dir("event-cache");
+        let paths = Paths::rooted(&root);
+        let mut cache = EventFiles::default();
+        let mut rows = Vec::new();
+        for (name, timestamps) in [
+            ("alpha", &[1, 4, 8, 9][..]),
+            ("beta", &[3, 5, 9]),
+            ("beta", &[3, 5, 9, 10]),
+            ("alpha", &[2, 2, 2]),
+            ("beta", &[]),
+        ] {
+            fs::create_dir_all(paths.vm_dir(name)).unwrap();
+            let file = paths.vm_dir(name).join("events.jsonl");
+            if timestamps.is_empty() {
+                fs::remove_file(file).unwrap();
+            } else {
+                let lines: String = timestamps
+                    .iter()
+                    .map(|ts| format!("{{\"ts\":{ts}}}\n"))
+                    .collect();
+                fs::write(root.join("replacement"), lines).unwrap();
+                fs::rename(root.join("replacement"), file).unwrap();
+            }
+            let mut files = EventFiles::scan(&paths);
+            rows = files.read(&paths, 3, Some((&cache, &rows)));
+            assert_eq!(rows, load_events(&paths, EventScope::All, None, 3));
+            cache = files;
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vm_cache_skips_static_plans_but_rechecks_processes() {
+        let root = temp_dir("vm-cache");
+        let dir = root.join("alpha");
+        fs::create_dir_all(&dir).unwrap();
+        let mut cache = VmCache::default();
+        for profile in ["kaze", "test"] {
+            fs::write(dir.join("new"), json!({"profile": profile}).to_string()).unwrap();
+            fs::rename(dir.join("new"), dir.join("plan.json")).unwrap();
+            assert_eq!(cache.scan(&root).unwrap()[0].profile, profile);
+            assert!(cache.scan(&root).is_none());
+        }
+        fs::write(dir.join("vm-state.json"), r#"{"status":"starting"}"#).unwrap();
+        for _ in 0..2 {
+            let vms = cache.scan(&root).unwrap();
+            assert_eq!(vms, state::list_vms(&root));
+            assert_eq!(vms[0].stored_status, "starting");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(cache.scan(&root).unwrap().is_empty());
+        assert!(cache.scan(&root).is_none());
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn load_log_kinds() {
         let root = temp_dir("logs");
         let paths = Paths::rooted(&root);
@@ -648,6 +829,17 @@ mod tests {
         assert_eq!(files[0].size, 2);
         assert_eq!(files[1].name, "b.txt");
         assert_eq!(count_transfer_files(&root), 2);
+        if let Some(mut watch) = ShareWatch::new(&root) {
+            assert!(watch.unchanged());
+            fs::rename(root.join("transfer"), root.join("previous")).unwrap();
+            assert!(!watch.unchanged());
+            assert!(ShareWatch::new(&root).is_none());
+            fs::create_dir(root.join("transfer")).unwrap();
+            let mut watch = ShareWatch::new(&root).unwrap();
+            fs::write(root.join("transfer/new"), b"123").unwrap();
+            assert!(!watch.unchanged());
+            assert_eq!(count_transfer_files(&root), 1);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

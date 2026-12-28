@@ -83,7 +83,7 @@ pub fn host_lines(app: &App) -> Vec<Line<'static>> {
     lines.push(Line::from(vec![
         Span::styled("share   ", Style::default().fg(theme::MUTED)),
         Span::raw(format!(
-            "{} file(s) in {} · HTTP :8088 configured by `hayate share`",
+            "{} file(s) in {} · wsm-linux transfer serve",
             app.host.xfer_files,
             app.paths.data_dir.join("transfer").display()
         )),

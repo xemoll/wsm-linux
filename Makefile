@@ -7,7 +7,9 @@ ENGINE_DIR  ?= engine/build
 BUILD_TYPE  ?= Release
 CMAKE       ?= cmake
 CARGO       ?= cargo
-NPROC       := $(shell nproc 2>/dev/null || echo 4)
+NPROC       ?= 1
+export CARGO_BUILD_JOBS ?= $(NPROC)
+export RUST_TEST_THREADS ?= $(NPROC)
 VERSION     := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 .RECIPEPREFIX = >
@@ -55,7 +57,7 @@ check: check-gen test clippy fmt
 
 # Full gate including generated tables; mirrors CI (scripts/check.sh).
 gates:
->bash scripts/check.sh
+>JOBS=$(NPROC) bash scripts/check.sh
 
 install: build
 >install -d $(DESTDIR)$(PREFIX)/bin
@@ -68,8 +70,9 @@ install: build
 >install -m 0644 configs/90-hayate-hugepages.conf $(DESTDIR)$(PREFIX)/share/hayate/90-hayate-hugepages.conf
 >install -d $(DESTDIR)$(PREFIX)/share/systemd/user
 >sed 's|^ExecStart=.*|ExecStart=$(PREFIX)/bin/hayated|' configs/hayated.service > $(DESTDIR)$(PREFIX)/share/systemd/user/hayated.service
->install -d $(DESTDIR)$(PREFIX)/share/doc/hayate
->install -m 0644 README.md LICENSE NOTICE docs/*.md $(DESTDIR)$(PREFIX)/share/doc/hayate/
+>install -d $(DESTDIR)$(PREFIX)/share/doc/hayate/docs
+>install -m 0644 README.md LICENSE NOTICE $(DESTDIR)$(PREFIX)/share/doc/hayate/
+>install -m 0644 docs/*.md $(DESTDIR)$(PREFIX)/share/doc/hayate/docs/
 
 uninstall:
 >rm -f $(DESTDIR)$(PREFIX)/bin/wsm-linux $(DESTDIR)$(PREFIX)/bin/hayate $(DESTDIR)$(PREFIX)/bin/hayated $(DESTDIR)$(PREFIX)/bin/hayate-tui $(DESTDIR)$(PREFIX)/bin/hayate-engine
@@ -83,10 +86,11 @@ dist: export RUSTFLAGS := $(RUSTFLAGS) --remap-path-prefix=$(HOME)=/build
 dist: build
 >mkdir -p dist
 >tar --exclude='.git' --exclude='.env*' --exclude='*.qcow2' --exclude='*.img' --exclude='*.dmg' --exclude='*.fd' --exclude='*.pem' --exclude='*.key' --exclude='*.part' --exclude='*.tmp' --exclude='*.log' --exclude='__pycache__' --owner=0 --group=0 --transform='s,^,$(PACKAGE)/,' -czf dist/$(PACKAGE).tar.gz Cargo.toml Cargo.lock crates Makefile README.md LICENSE NOTICE .gitignore .github/workflows engine/src engine/tests engine/CMakeLists.txt configs docs scripts packaging/PKGBUILD
->mkdir -p dist/$(BINARY)
+>mkdir -p dist/$(BINARY)/docs
 >install -m 0755 target/release/wsm-linux target/release/hayated target/release/hayate-tui $(ENGINE_DIR)/hayate-engine dist/$(BINARY)/
 >install -m 0644 LICENSE NOTICE README.md dist/$(BINARY)/
->tar -C dist --owner=0 --group=0 -czf dist/$(BINARY).tar.gz $(addprefix $(BINARY)/,wsm-linux hayated hayate-tui hayate-engine LICENSE NOTICE README.md)
+>install -m 0644 docs/*.md dist/$(BINARY)/docs/
+>tar -C dist --owner=0 --group=0 -czf dist/$(BINARY).tar.gz $(addprefix $(BINARY)/,wsm-linux hayated hayate-tui hayate-engine LICENSE NOTICE README.md $(wildcard docs/*.md))
 >cd dist && sha256sum $(PACKAGE).tar.gz $(BINARY).tar.gz > SHA256SUMS
 
 clean:

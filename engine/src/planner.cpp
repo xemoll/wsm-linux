@@ -92,10 +92,8 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
 
     // ---- CPU planning ----
     const int phys = std::max(1, p.host_cores);
-    bool have_free_threads = false;
-    if (is_hayate && h.threads_per_core >= 2) have_free_threads = true;
-    int auto_vcpus = phys;
-    if (is_hayate && !have_free_threads) auto_vcpus = std::max(1, phys - 1);
+    int auto_vcpus = h.recommended_vcpus();
+    if (is_hayate && h.threads_per_core < 2 && phys > 1) auto_vcpus = std::min(auto_vcpus, phys - 1);
     if (is_shizuku) auto_vcpus = std::min(2, phys);
 
     int vcpus = s.cpus > 0 ? s.cpus : auto_vcpus;
@@ -110,11 +108,10 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
     p.vcpus = vcpus;
 
     // vCPU pinning: one guest vCPU per physical core, primary SMT thread first.
-    std::set<int> used_primary;
+    p.vcpu_cpus.reserve(static_cast<size_t>(vcpus));
     for (int i = 0; i < vcpus && i < static_cast<int>(h.cores.size()); ++i) {
         const PhysicalCore& c = h.cores[static_cast<size_t>(i)];
         p.vcpu_cpus.push_back({c.primary()});
-        used_primary.insert(c.primary());
     }
     if (!is_shizuku && is_hayate) {
         // Housekeeping CPUs: prefer threads of completely unused physical cores first

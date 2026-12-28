@@ -12,27 +12,25 @@ use ratatui::Frame;
 
 /// Draw the events table.
 pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
-    let filtered = filtered_events(app);
-    let title = if app.search.is_empty() {
-        format!(
-            " Events — {} ({} event(s)) ",
-            app.event_scope.label(),
-            filtered.len()
-        )
+    let scope = match app.event_scope {
+        crate::model::EventScope::Selected => app.current_vm().map_or("no VM", |vm| &vm.name),
+        crate::model::EventScope::All => app.event_scope.label(),
+    };
+    let title = if app.search_text().is_empty() {
+        format!(" Events — {scope} ({} event(s)) ", app.event_rows.len())
     } else {
         format!(
-            " Events — {} ({} / {} match /{}/) ",
-            app.event_scope.label(),
-            filtered.len(),
+            " Events — {scope} ({} / {} match /{}/) ",
+            app.event_rows.len(),
             app.events.len(),
-            app.search
+            app.search_text()
         )
     };
-    let max_offset = filtered.len().saturating_sub(crate::app::TEXT_PAGE);
-    let offset = app.event_scroll.offset().min(max_offset);
-    let lines: Vec<Line<'static>> = if filtered.is_empty() {
+    let lines: Vec<Line<'static>> = if app.event_rows.is_empty() {
         vec![Line::from(Span::styled(
-            if app.events.is_empty() {
+            if app.loading_events() {
+                " Loading events…"
+            } else if app.events.is_empty() {
                 " no events recorded yet — start a VM or press a to show all VMs"
             } else {
                 " no events match the current search"
@@ -40,26 +38,15 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             theme::dim(),
         ))]
     } else {
-        filtered.iter().map(|ev| format_event_line(ev)).collect()
+        app.event_rows
+            .iter()
+            .skip(app.event_scroll.offset())
+            .take(app.event_scroll.page())
+            .map(|&index| format_event_line(&app.events[index]))
+            .collect()
     };
-    let paragraph = Paragraph::new(lines)
-        .block(super::pane_block(title, true))
-        .scroll((offset as u16, 0));
+    let paragraph = Paragraph::new(lines).block(super::pane_block(title, true));
     frame.render_widget(paragraph, area);
-}
-
-/// Filter the loaded events by the global search text.
-pub fn filtered_events(app: &App) -> Vec<&EventRecord> {
-    let q = app.search.trim().to_ascii_lowercase();
-    app.events
-        .iter()
-        .filter(|ev| {
-            q.is_empty()
-                || ev.vm.to_ascii_lowercase().contains(&q)
-                || ev.event.to_ascii_lowercase().contains(&q)
-                || ev.detail.to_ascii_lowercase().contains(&q)
-        })
-        .collect()
 }
 
 /// Colour for an event kind.

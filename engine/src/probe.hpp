@@ -72,6 +72,13 @@ struct Host {
 
     int64_t probed_at = 0;
 
+    int recommended_vcpus() const {
+        const int count = static_cast<int>(cores.size());
+        if (count >= 8) return count - 2;
+        if (count >= 4) return count - 1;
+        return count > 0 ? count : 1;
+    }
+
     uint64_t hugepages_available_mib() const {
         if (hugepage_size_kib == 0) return 0;
         return hugepages_free * hugepage_size_kib / 1024;
@@ -80,7 +87,8 @@ struct Host {
     int memory_total_mib() const { return static_cast<int>(mem_total_kib / 1024); }
 };
 
-Host probe_host();
+enum class ProbeScope { Full, Scheduling };
+Host probe_host(ProbeScope scope = ProbeScope::Full);
 std::string host_to_json(const Host& h);
 void host_write_json(JsonWriter& w, const Host& h);
 

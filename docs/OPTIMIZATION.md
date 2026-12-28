@@ -23,29 +23,14 @@ reads), and the operator interfaces (CLI reports, TUI history).
 
 ## 2. Engine: host probing and latency score
 
-`probe.cpp` collects host facts once and derives an actionable latency score
-rounded to a percentage:
+`hayate-engine latency` reads CPU topology, memory, KVM settings and scheduling
+information. It skips QEMU version detection, GPU and home disk discovery.
+`probe` and `snapshot` still include those checks.
 
-- presence of `/dev/kvm`,
-- CPU vendor and model,
-- `kvm.ignore_msrs` and `kvm.report_ignored_msrs`,
-- cpufreq availability and current governor,
-- hugepage totals (2 MiB and 1 GiB),
-- transparent hugepage setting,
-- NonStop TSC exposure,
-- io_uring support,
-- CPU topology, L3 groups and eligible vCPU sets.
-
-`compute_jitter_score()` weights these factors and
-`latency_grade()` maps the result to `A`–`D`. The score is deliberately
-monotone: fixing a factor never lowers it. Unit checks in
-`engine/tests/engine_tests.cpp` verify the ideal host scores 100 (`A`) while
-a poor host drops below 55 (`D`).
-
-Why this matters: the probe result drives `wsm-linux tune` and `wsm-linux optimize`
-recommendations, so we avoid guessing. For example, if the host lacks
-NonStop TSC, pinning vCPUs to separate physical cores reduces cross-CPU TSC
-compensation overhead.
+The jitter score is a configuration heuristic, not a measurement in milliseconds.
+`compute_jitter_score()` considers KVM access, MSR settings, the CPU governor,
+hugepages, THP, TSC, kernel version, swap use and L3 groups. The grade ranges
+from A to D. Use [measured timings](PERFORMANCE.md) to assess manager overhead.
 
 ## 3. Engine: memory optimisation
 
@@ -69,18 +54,17 @@ the dashboard only needs coarse host trends.
 
 ## 4. Engine: scheduler and affinity
 
-`scheduler.cpp` parses CPU lists (`parse_cpu_list("0-3,8,10-11")`),
-groups CPUs by L3 cache, and computes recommended vCPU and host-CPU sets.
-The recommendations aim to:
+The scheduler and planner count physical cores in the process affinity mask.
+Automatic planning leaves one core out of the vCPU set on 4–7 cores and two
+on 8 or more. `shizuku` caps automatic sizing at two vCPUs. Without SMT,
+`hayate` keeps at least one core out when possible. An explicit `--cpus`
+can use all available cores. This does not isolate cores from host processes.
 
-- avoid SMT siblings for vCPU placement when the host exposes them,
-- keep vCPUs within shared L3 groups where possible,
-- leave housekeeping CPUs free for the host kernel and I/O,
-- honour existing taskset/cpuset restrictions of the wsm-linux process.
-
-The planner consumes the schedule when generating QEMU arguments. The
-`Affinity` event in `events.jsonl` records applied changes so the TUI and
-`wsm-linux diag` can display what happened.
+The supervisor intersects saved affinity masks with the current allowed CPUs.
+It stops scanning threads once all requested vCPUs are pinned in vCPU-only
+mode. Full pinning keeps checking for new I/O workers. On an idle guest the
+supervisor waits for signals or the next deadline rather than waking every
+40 ms. Applied changes are logged as `affinity` events.
 
 ## 5. Engine: planner and reports
 
@@ -172,65 +156,44 @@ lines, skipping them instead of failing an entire tab.
 
 ## 9. TUI: bounded reads and sampling
 
-The dashboard must stay responsive even with giant logs and many VMs:
-
-- Logs: `read_tail()` opens the file, seeks to at most the last 512 KiB,
-  drops a partial first line when starting mid-file, and returns at most 400
-  lines. A 10 GiB serial log therefore costs a constant-size read.
-- Events: the TUI keeps a bounded tail per selected scope (capped lines) and
-  filters in memory.
-- Host probes run every five seconds; VM state and metrics refresh at one
-  second; rendering is decoupled from polling (200 ms event loop).
-- History buffers cap at 120 samples per VM (two minutes at one-second
-  cadence). Sparklines are drawn from at most the buffer length.
-- `vm_metrics()` only touches `/proc/<pid>` for running VMs with a live
-  QEMU PID; stopped VMs skip the probe.
-- File metadata and directory listings for Share use a single `read_dir`
-  pass.
-
-Selection preservation also matters for perceived performance: each refresh
-rebuilds the visible index list once and keeps the selected VM by name,
-avoiding flicker and lost highlights.
+- VM state refreshes about once a second. Unchanged stopped plans use cached
+  summaries keyed by device, inode, size and change time. Live processes are
+  rechecked, and samples from a replaced process are discarded.
+- Each log or events file is read from the tail (up to 512 KiB, 400 lines).
+  Unchanged files skip the read. All-VM events merge changed tails with the
+  previous 400 rows; removing old data can require a full refill.
+- Share and the header count use one-shot directory watches. Changes trigger
+  a rescan at the next refresh. Watches expire after 30 seconds; where inotify
+  is unavailable, the dashboard falls back to ordinary directory scans.
+- History holds up to 120 samples per VM. Only the selected live guest is
+  sampled. The selected VM and file are tracked by name across refreshes.
 
 ## 10. TUI: rendering
 
-The TUI uses `ratatui` with immediate-mode drawing. The expensive part of a
-terminal UI is usually redundant full-screen writes, so the app:
-
-- draws only when state changes or a tick fires,
-- computes visible rows with `Constraint` layout rather than nested manual
-  scroll loops,
-- renders a fixed page of lines per pane (VM_PAGE = 10, TEXT_PAGE = 15,
-  LOG_PAGE = 18) instead of building widgets for thousands of lines,
-- truncates long VM names in-row without allocating the entire formatted
-  line twice.
-
-The theme module centralizes styles so draws do not repeatedly construct
-colours and modifiers.
+Lists build widgets only for the visible rows. Page size follows the current
+terminal dimensions. Consecutive navigation presses can share a frame for up
+to 8 ms; non-navigation keys end the batch. The input wait is at most 200 ms
+when idle and shortens to 1–25 ms while waiting for jobs or file scans. Input
+interrupts the wait immediately.
 
 ## 11. Startup and communication
 
-- Host probes are persisted across CLI invocations: the first call runs
+- Only the QEMU version is cached across CLI invocations. The first call runs
   `qemu-system-x86_64 --version`, while later calls reuse a fingerprinted
   cache entry (binary path, size, mtime, inode) under
   `$XDG_CACHE_HOME/hayate/qemu-version.json` (override with
   `HAYATE_PROBE_CACHE`, disable with `HAYATE_NO_PROBE_CACHE=1`). Any QEMU
   upgrade changes the fingerprint and refreshes the entry automatically.
 - Version probing uses `run_capture_line()` (`fork` + `execvp` directly,
-  no shell pipeline, bounded first line, 2 s timeout) instead of
+  no shell pipeline, bounded first line, 5 s timeout) instead of
   `popen("... | head -n 1")`.
 - `hayate-engine snapshot` returns `{host, latency}` from a single
   `probe_host()` call; `hayate-proto::engine::snapshot()` consumes it with
   an automatic fallback to separate `probe` + `latency` calls, and is used
   by `wsm-linux report` and `wsm-linux optimize`.
-- On this machine the warm cache cuts `hayate-engine probe` from ~18.2 ms
-  to ~1.7 ms and `latency`/`snapshot` to ~2.2 ms (median of 15 runs,
-  Release, `HAYATE_NATIVE=OFF`). Cold cache pays the one-time QEMU query
-  (~17.5 ms).
-- In the TUI, `host_snapshot()` runs `latency` and `memopt` in parallel
-  threads, so a host refresh waits for the slower command rather than their
-  sum.
-- The Rust CLI talks to the engine over a Unix socket with newline-delimited
+- One background worker runs `latency` and `memopt` in sequence every five
+  seconds. The next batch cannot start until the previous one finishes.
+- The Rust CLI talks to the daemon over a Unix socket with newline-delimited
   JSON (`hayate-proto::rpc`), using timeouts and ping checks to avoid
   hanging on a stale daemon.
 - QMP calls go through `hayate-engine qmp ...` or direct engine QMP code;
@@ -265,35 +228,12 @@ wsm-linux plan-audit plan.json --diff old.json
 scripts/check.sh
 
 # Engine-level test suite
-cmake --build engine/build -j4
-./engine/build/hayate-keyboard-tests
-./engine/build/hayate-engine-tests
+cmake --build engine/build -j1
+ctest --test-dir engine/build --output-on-failure
 
-# Full Rust workspace tests
-cargo test --workspace --no-fail-fast
-
-# Stress script (creates temporary VMs; check it first)
-scripts/stress-test.sh
+# Full Rust workspace tests, one build job and one test thread
+CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 cargo test --workspace --locked
 ```
 
-The benchmark subcommand (`wsm-linux bench`) measures QMP round trips and
-report generation; it is intended for before/after comparisons on the same
-host.
-
-## 13. Future work
-
-Ideas that follow from the current structure without changing contracts:
-
-- Cache parsed `plan.json` per VM keyed by mtime instead of re-reading each
-  refresh on the TUI's Monitor tab.
-- Incremental log reading using inode + offset instead of tail windows when
-  files are small enough to track.
-- Persist the remaining static host facts (CPU topology, GPU/IOMMU probe)
-  keyed by kernel/CPU model next to the QEMU version cache if cold start ever
-  matters; currently warm `probe`/`snapshot` are ~2 ms.
-- Optional `--follow` streaming for events through the RPC socket rather
-  than polling files.
-- SIMD-assisted keymap construction if layout parsing ever becomes a
-  startup bottleneck (currently sub-millisecond).
-- Exporting engine memory samples into `history::History` directly so host
-  and QEMU series share one implementation.
+`wsm-linux bench` measures host probing, planning, JSON encoding and parsing,
+and argument copying. It does not start a guest.

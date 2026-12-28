@@ -9,6 +9,10 @@
 # readable. The same steps are mirrored in .github/workflows/ci.yml.
 set -euo pipefail
 
+jobs="${JOBS:-1}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$jobs}"
+export RUST_TEST_THREADS="${RUST_TEST_THREADS:-$jobs}"
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 step() {
@@ -28,7 +32,6 @@ step "rust tests (unit + integration)"
 cargo test --workspace --locked --no-fail-fast
 
 if [[ "${HAYATE_SKIP_ENGINE:-0}" != "1" ]]; then
-    jobs="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
     step "C++23 engine configure + build"
     cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release -DHAYATE_NATIVE=OFF
     cmake --build engine/build -j "$jobs"

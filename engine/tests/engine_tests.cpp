@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <sched.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -67,10 +68,23 @@ static void test_cpu_list() {
 }
 
 static void test_probe() {
+    const auto scheduling = probe_host(ProbeScope::Scheduling);
     Host h = probe_host();
+    CHECK_EQ(scheduling.cpu_model, h.cpu_model);
+    CHECK_EQ(scheduling.logical_cpus, h.logical_cpus);
+    CHECK_EQ(scheduling.mem_total_kib, h.mem_total_kib);
+    CHECK_EQ(scheduling.kvm_device, h.kvm_device);
+    CHECK(!h.tools.empty());
     CHECK(!h.os_pretty.empty());
     CHECK(h.logical_cpus > 0);
     CHECK(!h.cores.empty());
+    cpu_set_t allowed;
+    if (::sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+        CHECK_EQ(h.logical_cpus, CPU_COUNT(&allowed));
+        for (const auto& core : h.cores) {
+            for (int cpu : core.threads) CHECK(CPU_ISSET(cpu, &allowed));
+        }
+    }
     CHECK(h.mem_total_kib > 0);
     CHECK(h.mem_available_kib > 0);
     CHECK(h.mem_available_kib <= h.mem_total_kib);
@@ -121,6 +135,20 @@ static void test_planner() {
     CHECK(p.vcpus >= 1 && p.vcpus <= static_cast<int>(h.cores.size()));
     CHECK(p.memory_mib >= 512);
     CHECK(p.memory_mib <= h.memory_available_mib() - 2048 + 256);
+    {
+        auto desktop = h;
+        desktop.cores.clear();
+        desktop.threads_per_core = 1;
+        for (int count = 1; count <= 8; ++count) {
+            desktop.cores.push_back({0, count - 1, {count - 1}});
+            desktop.logical_cpus = count;
+            const int expected[] = {1, 2, 3, 3, 4, 5, 6, 6};
+            CHECK_EQ(build_plan(desktop, s).vcpus, expected[count - 1]);
+        }
+        auto explicit_cpus = s;
+        explicit_cpus.cpus = 8;
+        CHECK_EQ(build_plan(desktop, explicit_cpus).vcpus, 8);
+    }
     {
         auto constrained = h;
         for (uint64_t available : {0, 1536, 2048, 3071}) {

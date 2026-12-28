@@ -15,7 +15,8 @@ use hayate_proto::{paths, state};
 use serde_json::json;
 
 use super::diagnostics::{
-    detect_smt_contention, format_cpu_list, read_smt_siblings, scan_process_threads, ThreadAffinity,
+    detect_smt_contention, format_cpu_list, parse_status_affinity, read_smt_siblings,
+    scan_process_threads, ThreadAffinity,
 };
 use super::{util, Ctx};
 
@@ -112,7 +113,11 @@ pub fn run_pass(pid: u32, dry_run: bool) -> AutotunePass {
     let threads = scan_process_threads(pid);
     let siblings = read_smt_siblings();
     let vcpu_count = threads.iter().filter(|t| t.is_vcpu).count();
-    let target = compute_free_housekeeping_cpus(&threads, &siblings);
+    let mut target = compute_free_housekeeping_cpus(&threads, &siblings);
+    let allowed = parse_status_affinity(
+        &std::fs::read_to_string("/proc/thread-self/status").unwrap_or_default(),
+    );
+    target.retain(|cpu| allowed.binary_search(cpu).is_ok());
     let conflicts = detect_smt_contention(&threads, &siblings);
 
     let mut pass = AutotunePass {

@@ -16,6 +16,8 @@ use crate::model::{
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hayate_proto::state::{self, VmMetrics, VmSummary};
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Seconds between automatic data refreshes.
@@ -39,15 +41,29 @@ enum JobResult {
 
 struct VmJob {
     label: String,
-    worker: std::thread::JoinHandle<Result<JobResult, String>>,
+    worker: JoinHandle<(Result<JobResult, String>, Vec<VmSummary>)>,
 }
+
+type EventBatch = (data::EventFiles, Vec<EventRecord>);
+type VmBatch = (data::VmCache, Option<Vec<VmSummary>>);
+type Watched<T> = (Option<data::ShareWatch>, T);
 
 /// Dashboard application state.
 pub struct App {
     pub paths: Paths,
     query_host: bool,
-    host_probe: Option<std::thread::JoinHandle<HostSnapshot>>,
-    qmp_probe: Option<std::thread::JoinHandle<HashMap<String, i64>>>,
+    vm_probe: Option<JoinHandle<VmBatch>>,
+    vm_cache: data::VmCache,
+    refresh_requested: bool,
+    host_probe: Option<JoinHandle<Watched<HostSnapshot>>>,
+    count_watch: Option<data::ShareWatch>,
+    qmp_probe: Option<JoinHandle<HashMap<String, i64>>>,
+    event_probe: Option<JoinHandle<Option<EventBatch>>>,
+    event_files: Option<data::EventFiles>,
+    event_stamp: Option<(String, data::FileStamp)>,
+    share_probe: Option<JoinHandle<Watched<Vec<ShareFile>>>>,
+    share_watch: Option<data::ShareWatch>,
+    share_loaded: bool,
     paused_vms: HashMap<String, i64>,
     last_qmp_refresh: Instant,
     job: Option<VmJob>,
@@ -58,6 +74,7 @@ pub struct App {
     pub visible: Vec<usize>,
     /// Selection cursor into `visible`.
     pub selected: usize,
+    pub(crate) vm_page: usize,
     pub tab: Tab,
     prev_tab: Tab,
     pub sort: SortMode,
@@ -76,12 +93,15 @@ pub struct App {
     pub live_metrics: Option<VmMetrics>,
     pub plan_details: Option<PlanDetails>,
     plan_for: Option<String>,
+    plan_stamp: Option<data::FileStamp>,
 
-    pub last_refresh: Instant,
+    last_refresh: Option<Instant>,
     last_host_refresh: Instant,
 
     pub event_scope: EventScope,
-    pub events: Vec<EventRecord>,
+    pub events: Arc<[EventRecord]>,
+    pub(crate) event_rows: Vec<usize>,
+    event_search: String,
     pub event_scroll: Scroll,
 
     pub log_kind: LogKind,
@@ -90,9 +110,13 @@ pub struct App {
     pub log_path: String,
     pub log_scroll: Scroll,
     log_loaded_for: Option<(String, LogKind)>,
+    log_stamp: Option<data::FileStamp>,
 
     pub share_files: Vec<ShareFile>,
     pub share_selected: usize,
+    pub(crate) share_page: usize,
+    pub(crate) share_rows: Vec<usize>,
+    share_search: String,
 
     pub help_scroll: Scroll,
 }
@@ -119,8 +143,18 @@ impl App {
         let mut app = App {
             paths,
             query_host,
+            vm_probe: None,
+            vm_cache: data::VmCache::default(),
+            refresh_requested: false,
             host_probe: None,
+            count_watch: None,
             qmp_probe: None,
+            event_probe: None,
+            event_files: None,
+            event_stamp: None,
+            share_probe: None,
+            share_watch: None,
+            share_loaded: false,
             paused_vms: HashMap::new(),
             last_qmp_refresh: old,
             job: None,
@@ -128,6 +162,7 @@ impl App {
             vms: Vec::new(),
             visible: Vec::new(),
             selected: 0,
+            vm_page: VM_PAGE,
             tab: Tab::Vms,
             prev_tab: Tab::Vms,
             sort: SortMode::Name,
@@ -145,10 +180,13 @@ impl App {
             live_metrics: None,
             plan_details: None,
             plan_for: None,
-            last_refresh: old,
+            plan_stamp: None,
+            last_refresh: None,
             last_host_refresh: old,
             event_scope: EventScope::Selected,
-            events: Vec::new(),
+            events: Arc::default(),
+            event_rows: Vec::new(),
+            event_search: String::new(),
             event_scroll: Scroll::new(TEXT_PAGE),
             log_kind: LogKind::Serial,
             log_lines: Vec::new(),
@@ -156,8 +194,12 @@ impl App {
             log_path: String::new(),
             log_scroll: Scroll::new(LOG_PAGE),
             log_loaded_for: None,
+            log_stamp: None,
             share_files: Vec::new(),
             share_selected: 0,
+            share_page: VM_PAGE,
+            share_rows: Vec::new(),
+            share_search: String::new(),
             help_scroll: Scroll::new(TEXT_PAGE),
         };
         app.refresh();
@@ -211,10 +253,47 @@ impl App {
 
     /// Reload all VM, host and tab data.
     pub fn refresh(&mut self) {
-        let anchor = self.selected_name();
-        self.vms = state::list_vms(&self.paths.vms_dir);
-        self.apply_pauses();
-        self.rebuild_visible(anchor);
+        if !self.query_host {
+            let updates = self.vm_cache.scan(&self.paths.vms_dir);
+            self.apply_vms(updates);
+        } else if self.vm_probe.is_none() {
+            let dir = self.paths.vms_dir.clone();
+            let mut cache = std::mem::take(&mut self.vm_cache);
+            self.vm_probe = Some(std::thread::spawn(move || {
+                let updates = cache.scan(&dir);
+                (cache, updates)
+            }));
+        } else {
+            self.refresh_requested = true;
+        }
+    }
+
+    fn apply_vms(&mut self, updates: Option<Vec<VmSummary>>) {
+        if let Some(vms) = updates {
+            if vms != self.vms {
+                let anchor = self.selected_name();
+                for old in &self.vms {
+                    if !self.last_vm_cpu.contains_key(&old.name) {
+                        continue;
+                    }
+                    let current = vms
+                        .binary_search_by(|vm| vm.name.cmp(&old.name))
+                        .ok()
+                        .map(|index| &vms[index]);
+                    if !current.is_some_and(|vm| {
+                        vm.alive && vm.qemu_pid == old.qemu_pid && vm.started_at == old.started_at
+                    }) {
+                        self.last_vm_cpu.remove(&old.name);
+                        self.vm_history.remove(&old.name);
+                    }
+                }
+                self.vms = vms;
+                self.apply_pauses();
+                self.rebuild_visible(anchor);
+            }
+            self.load_plan_for_selected();
+            self.sample_selected();
+        }
         if self.query_host
             && self.qmp_probe.is_none()
             && self.job.is_none()
@@ -252,18 +331,81 @@ impl App {
             && self.last_host_refresh.elapsed() >= Duration::from_secs(HOST_REFRESH_SECS)
         {
             let dir = self.paths.data_dir.clone();
-            self.host_probe = Some(std::thread::spawn(move || data::host_snapshot(&dir)));
+            let mut watch = self.count_watch.take();
+            let files = self.host.xfer_files;
+            self.host_probe = Some(std::thread::spawn(move || {
+                if watch.as_mut().is_some_and(data::ShareWatch::unchanged) {
+                    (watch, data::host_snapshot_with_count(files))
+                } else {
+                    (data::ShareWatch::new(&dir), data::host_snapshot(&dir))
+                }
+            }));
             self.last_host_refresh = Instant::now();
         }
-        self.load_plan_for_selected(true);
-        self.sample_selected();
         self.refresh_tab_views();
-        self.last_refresh = Instant::now();
+        self.last_refresh = Some(Instant::now());
     }
 
     /// Called by the event loop; performs the auto-refresh when unpaused.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
+        if self.vm_probe.as_ref().is_some_and(JoinHandle::is_finished) {
+            match self.vm_probe.take().unwrap().join() {
+                Ok((cache, updates)) => {
+                    self.vm_cache = cache;
+                    changed |= updates.is_some() || matches!(self.tab, Tab::Events | Tab::Logs);
+                    self.apply_vms(updates);
+                }
+                Err(_) => {
+                    self.last_refresh = Some(Instant::now());
+                    self.say_warn("VM list refresh failed");
+                    changed = true;
+                }
+            }
+        }
+        if self
+            .event_probe
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            let result = self.event_probe.take().unwrap().join();
+            if self.event_scope == EventScope::All {
+                match result {
+                    Ok(Some((files, events))) => {
+                        self.event_files = Some(files);
+                        self.events = events.into();
+                        self.filter_events();
+                        changed = true;
+                    }
+                    Ok(None) if self.event_files.is_none() => self.reload_events(),
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.say_warn("event scan failed");
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if self
+            .share_probe
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            match self.share_probe.take().unwrap().join() {
+                Ok((watch, files)) => {
+                    self.share_watch = watch;
+                    self.share_loaded = true;
+                    let anchor = self
+                        .share_rows
+                        .get(self.share_selected)
+                        .map(|&index| self.share_files[index].name.clone());
+                    self.share_files = files;
+                    self.filter_files(anchor.as_deref());
+                }
+                Err(_) => self.say_warn("transfer folder scan failed"),
+            }
+            changed = true;
+        }
         if self.message.as_ref().is_some_and(|msg| !msg.is_fresh()) {
             self.message = None;
             changed = true;
@@ -274,7 +416,8 @@ impl App {
             .is_some_and(|job| job.is_finished())
         {
             match self.host_probe.take().unwrap().join() {
-                Ok(host) => {
+                Ok((watch, host)) => {
+                    self.count_watch = watch;
                     self.host = host;
                     self.host_summary = self.host.summary_line();
                     if let Some(sample) = self.host.to_sample() {
@@ -307,12 +450,19 @@ impl App {
             let job = self.job.take().unwrap();
             self.qmp_probe = None;
             self.last_qmp_refresh = Instant::now() - Duration::from_secs(HOST_REFRESH_SECS);
-            self.refresh();
-            match job
-                .worker
-                .join()
-                .unwrap_or_else(|_| Err(format!("{} failed", job.label)))
-            {
+            let result = match job.worker.join() {
+                Ok((result, vms)) => {
+                    self.vm_probe = None;
+                    self.vm_cache = data::VmCache::default();
+                    self.apply_vms(Some(vms));
+                    result
+                }
+                Err(_) => {
+                    self.refresh();
+                    Err(format!("{} failed", job.label))
+                }
+            };
+            match result {
                 Ok(JobResult::Done(message)) => self.say(message),
                 Ok(JobResult::Cloned { source, target }) => {
                     if self.selected_name().as_ref() == Some(&source) {
@@ -334,9 +484,25 @@ impl App {
             }
             changed = true;
         }
-        if !self.paused && self.last_refresh.elapsed() >= Duration::from_secs(AUTO_REFRESH_SECS) {
+        let manual =
+            self.refresh_requested && self.share_probe.is_none() && self.event_probe.is_none();
+        let due = !self.paused
+            && self
+                .last_refresh
+                .is_some_and(|last| last.elapsed() >= Duration::from_secs(AUTO_REFRESH_SECS));
+        if self.vm_probe.is_none() && (manual || due) {
+            if manual {
+                self.refresh_requested = false;
+                self.vm_cache = data::VmCache::default();
+                self.plan_stamp = None;
+                self.share_watch = None;
+                self.count_watch = None;
+                self.log_stamp = None;
+                self.event_files = None;
+                self.event_stamp = None;
+            }
             self.refresh();
-            changed = true;
+            changed |= self.vm_probe.is_none();
         }
         changed
     }
@@ -352,7 +518,9 @@ impl App {
 
     fn rebuild_visible_keep(&mut self) {
         self.rebuild_visible(self.selected_name());
-        self.load_plan_for_selected(false);
+        if self.plan_for != self.selected_name() {
+            self.after_selection_moved();
+        }
     }
 
     fn rebuild_visible(&mut self, anchor: Option<String>) {
@@ -374,19 +542,26 @@ impl App {
         }
     }
 
-    fn load_plan_for_selected(&mut self, force: bool) {
+    fn load_plan_for_selected(&mut self) {
         let name = self.selected_name();
-        if !force && self.plan_for == name {
+        let stamp = name
+            .as_deref()
+            .and_then(|vm| data::file_stamp(&self.paths.vm_dir(vm).join("plan.json")));
+        if self.plan_for == name && stamp.is_some() && self.plan_stamp == stamp {
             return;
+        }
+        if self.plan_for != name && self.event_scope == EventScope::Selected {
+            self.event_scroll.bottom();
         }
         self.plan_details = name
             .as_deref()
             .and_then(|n| data::load_plan_details(&self.paths, n));
         self.plan_for = name;
+        self.plan_stamp = stamp;
     }
 
     fn sample_selected(&mut self) {
-        let Some(vm) = self.current_vm().cloned() else {
+        let Some(vm) = self.current_vm().filter(|vm| vm.alive).cloned() else {
             self.live_metrics = None;
             return;
         };
@@ -415,47 +590,147 @@ impl App {
         }
     }
 
+    pub fn pending_work(&self) -> bool {
+        self.refresh_requested
+            || self.job.is_some()
+            || self.vm_probe.is_some()
+            || self.event_probe.is_some()
+            || self.share_probe.is_some()
+    }
+
+    pub(crate) fn loading_vms(&self) -> bool {
+        self.vm_probe.is_some() && self.last_refresh.is_none()
+    }
+
+    pub(crate) fn loading_events(&self) -> bool {
+        self.event_scope == EventScope::All
+            && self.event_files.is_none()
+            && self.event_probe.is_some()
+    }
+
+    pub(crate) fn loading_files(&self) -> bool {
+        self.share_probe.is_some() && !self.share_loaded
+    }
+
     fn reload_events(&mut self) {
-        let was_bottom = self.event_scroll.at_bottom();
-        let selected = self.selected_name();
-        self.events = data::load_events(
-            &self.paths,
-            self.event_scope,
-            selected.as_deref(),
-            data::DEFAULT_TAIL_LINES,
-        );
-        self.event_scroll.set_bounds(self.events.len(), TEXT_PAGE);
-        if was_bottom {
-            self.event_scroll.follow();
+        if self.event_scope == EventScope::All {
+            if self.event_probe.is_none() {
+                let paths = self.paths.clone();
+                let previous = self.event_files.clone();
+                let rows = Arc::clone(&self.events);
+                self.event_probe = Some(std::thread::spawn(move || {
+                    let mut files = data::EventFiles::scan(&paths);
+                    if previous.as_ref() == Some(&files) {
+                        return None;
+                    }
+                    let cached = previous.as_ref().map(|old| (old, rows.as_ref()));
+                    let events = files.read(&paths, data::DEFAULT_TAIL_LINES, cached);
+                    Some((files, events))
+                }));
+            }
+        } else {
+            let name = self.selected_name();
+            let stamp = name.as_ref().and_then(|vm| {
+                data::file_stamp(&self.paths.vm_dir(vm).join("events.jsonl"))
+                    .map(|stamp| (vm.clone(), stamp))
+            });
+            if stamp.is_some() && stamp == self.event_stamp {
+                return;
+            }
+            self.events = data::load_events(
+                &self.paths,
+                self.event_scope,
+                name.as_deref(),
+                data::DEFAULT_TAIL_LINES,
+            )
+            .into();
+            self.event_stamp = stamp.filter(|_| !self.events.is_empty());
+            self.filter_events();
         }
+    }
+
+    fn filter_events(&mut self) {
+        let query = self.event_search.to_lowercase();
+        self.event_rows.clear();
+        for (index, event) in self.events.iter().enumerate() {
+            if query.is_empty()
+                || [&event.vm, &event.event, &event.detail]
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(&query))
+            {
+                self.event_rows.push(index);
+            }
+        }
+        self.event_scroll
+            .set_tail(self.event_rows.len(), self.event_scroll.page());
     }
 
     fn reload_logs(&mut self) {
         let Some(name) = self.selected_name() else {
             self.log_lines.clear();
             self.log_error = None;
-            self.log_scroll.set_bounds(0, LOG_PAGE);
+            self.log_path.clear();
+            self.log_loaded_for = None;
+            self.log_stamp = None;
+            self.log_scroll.set_bounds(0, self.log_scroll.page());
             return;
         };
-        let was_bottom = self.log_scroll.at_bottom();
-        let view = data::load_log(&self.paths, &name, self.log_kind, data::DEFAULT_TAIL_LINES);
+        let source = (name, self.log_kind);
+        let stamp = data::file_stamp(&self.paths.vm_dir(&source.0).join(self.log_kind.file_name()));
+        if self.log_loaded_for.as_ref() != Some(&source) {
+            self.log_scroll.bottom();
+        } else if stamp.is_some() && stamp == self.log_stamp && self.log_error.is_none() {
+            return;
+        }
+        let view = data::load_log(
+            &self.paths,
+            &source.0,
+            self.log_kind,
+            data::DEFAULT_TAIL_LINES,
+        );
         self.log_path = view.path.to_string_lossy().to_string();
         self.log_lines = view.lines;
         self.log_error = view.error;
-        self.log_loaded_for = Some((name, self.log_kind));
-        self.log_scroll.set_bounds(self.log_lines.len(), LOG_PAGE);
-        if was_bottom {
-            self.log_scroll.follow();
-        }
+        self.log_loaded_for = Some(source);
+        self.log_stamp = stamp;
+        self.log_scroll
+            .set_tail(self.log_lines.len(), self.log_scroll.page());
     }
 
     fn reload_share(&mut self) {
-        self.share_files = data::list_share_files(&self.paths.data_dir);
-        if self.share_files.is_empty() {
-            self.share_selected = 0;
-        } else if self.share_selected >= self.share_files.len() {
-            self.share_selected = self.share_files.len() - 1;
+        if self.share_probe.is_some()
+            || self
+                .share_watch
+                .as_mut()
+                .is_some_and(data::ShareWatch::unchanged)
+        {
+            return;
         }
+        let dir = self.paths.data_dir.clone();
+        self.share_watch = None;
+        self.share_probe = Some(std::thread::spawn(move || {
+            (data::ShareWatch::new(&dir), data::list_share_files(&dir))
+        }));
+    }
+
+    fn filter_files(&mut self, anchor: Option<&str>) {
+        let query = self.share_search.to_lowercase();
+        self.share_rows.clear();
+        for (index, file) in self.share_files.iter().enumerate() {
+            if query.is_empty() || file.name.to_lowercase().contains(&query) {
+                self.share_rows.push(index);
+            }
+        }
+        self.share_selected = anchor
+            .and_then(|name| {
+                self.share_rows
+                    .iter()
+                    .position(|&index| self.share_files[index].name == name)
+            })
+            .unwrap_or(
+                self.share_selected
+                    .min(self.share_rows.len().saturating_sub(1)),
+            );
     }
 
     /// Switch to a tab and refresh its data.
@@ -464,19 +739,7 @@ impl App {
             self.prev_tab = self.tab;
         }
         self.tab = tab;
-        match tab {
-            Tab::Events => self.reload_events(),
-            Tab::Logs => {
-                if self.log_loaded_for.as_ref().map(|(n, k)| (n.as_str(), *k))
-                    != self.selected_name().as_deref().map(|n| (n, self.log_kind))
-                {
-                    self.log_loaded_for = None;
-                }
-                self.reload_logs();
-            }
-            Tab::Share => self.reload_share(),
-            _ => {}
-        }
+        self.refresh_tab_views();
     }
 
     fn toggle_help(&mut self) {
@@ -491,14 +754,11 @@ impl App {
     }
 
     fn after_selection_moved(&mut self) {
-        self.load_plan_for_selected(true);
+        self.load_plan_for_selected();
         self.sample_selected();
         match self.tab {
-            Tab::Events => self.reload_events(),
-            Tab::Logs => {
-                self.log_loaded_for = None;
-                self.reload_logs();
-            }
+            Tab::Events if self.event_scope == EventScope::Selected => self.reload_events(),
+            Tab::Logs => self.reload_logs(),
             _ => {}
         }
     }
@@ -517,6 +777,9 @@ impl App {
 
     fn select_vm_index(&mut self, index: usize) {
         if self.visible.is_empty() {
+            if self.loading_vms() {
+                self.selected = index;
+            }
             return;
         }
         let clamped = index.min(self.visible.len() - 1);
@@ -573,7 +836,10 @@ impl App {
         let paths = self.paths.clone();
         self.job = Some(VmJob {
             label,
-            worker: std::thread::spawn(move || task(paths)),
+            worker: std::thread::spawn(move || {
+                let dir = paths.vms_dir.clone();
+                (task(paths), state::list_vms(&dir))
+            }),
         });
     }
 
@@ -642,19 +908,17 @@ impl App {
         match action {
             ConfirmAction::Stop => self.deliver_stop(name, StopSignal::Term),
             ConfirmAction::Kill => self.deliver_stop(name, StopSignal::Kill),
-            ConfirmAction::Delete => match actions::delete_vm(&self.paths, name) {
-                Ok(freed) => {
-                    if self.selected_name().as_deref() == Some(name) {
-                        // selection will be clamped by refresh
-                    }
-                    self.say(format!(
-                        "deleted '{name}' (freed {})",
-                        crate::charts::human_bytes(freed)
-                    ));
-                    self.refresh();
-                }
-                Err(e) => self.say_error(format!("delete failed: {e}")),
-            },
+            ConfirmAction::Delete => {
+                let name = name.to_owned();
+                self.run_job(format!("Deleting '{name}'…"), move |paths| {
+                    let size = actions::delete_vm(&paths, &name)
+                        .map_err(|err| format!("delete failed: {err}"))?;
+                    Ok(JobResult::Done(format!(
+                        "deleted '{name}' ({})",
+                        crate::charts::human_bytes(size)
+                    )))
+                });
+            }
         }
     }
 
@@ -726,15 +990,47 @@ impl App {
         }
     }
 
+    pub fn search_text(&self) -> &str {
+        match self.tab {
+            Tab::Events => &self.event_search,
+            Tab::Share => &self.share_search,
+            _ => &self.search,
+        }
+    }
+
+    fn set_search(&mut self, query: String) {
+        let count = match self.tab {
+            Tab::Events => {
+                self.event_search = query;
+                self.filter_events();
+                self.event_scroll.bottom();
+                self.event_rows.len()
+            }
+            Tab::Share => {
+                self.share_search = query;
+                self.share_selected = 0;
+                self.filter_files(None);
+                self.share_rows.len()
+            }
+            _ => {
+                self.search = query;
+                self.rebuild_visible_keep();
+                self.visible.len()
+            }
+        };
+        if self.search_text().is_empty() {
+            self.say("search cleared");
+        } else {
+            self.say(format!(
+                "search '{}' · {count} match(es)",
+                self.search_text()
+            ));
+        }
+    }
+
     fn open_input(&mut self, kind: InputKind, title: impl Into<String>) {
         let line = match kind {
-            InputKind::Search => {
-                if self.search.is_empty() {
-                    InputLine::new()
-                } else {
-                    InputLine::with_text(self.search.clone())
-                }
-            }
+            InputKind::Search => InputLine::with_text(self.search_text()),
             InputKind::Clone { .. } => InputLine::new(),
         };
         self.overlay = Overlay::Input {
@@ -746,20 +1042,7 @@ impl App {
 
     fn submit_input(&mut self, kind: InputKind, text: String) {
         match kind {
-            InputKind::Search => {
-                self.search = text;
-                self.rebuild_visible_keep();
-                if self.search.is_empty() {
-                    self.say("search cleared");
-                } else {
-                    let msg = format!(
-                        "search '{}' · {} match(es)",
-                        self.search,
-                        self.visible.len()
-                    );
-                    self.say(msg);
-                }
-            }
+            InputKind::Search => self.set_search(text),
             InputKind::Clone { source } => self.clone_vm(source, text),
         }
     }
@@ -781,8 +1064,8 @@ impl App {
             Command::Stop => self.ask_confirm(ConfirmAction::Stop),
             Command::Kill => self.ask_confirm(ConfirmAction::Kill),
             Command::Refresh => {
-                self.refresh();
-                self.say("refreshed");
+                self.refresh_requested = true;
+                self.say("refresh requested");
             }
             Command::Pause(paused) => {
                 self.paused = paused;
@@ -815,30 +1098,22 @@ impl App {
                 self.rebuild_visible_keep();
                 self.say(format!("sort: {}", self.sort.label()));
             }
-            Command::Search(query) => {
-                self.search = query;
-                self.rebuild_visible_keep();
-                let msg = format!(
-                    "search '{}' · {} match(es)",
-                    self.search,
-                    self.visible.len()
-                );
-                self.say(msg);
-            }
-            Command::ClearSearch => {
-                self.search.clear();
-                self.rebuild_visible_keep();
-                self.say("search cleared");
-            }
+            Command::Search(query) => self.set_search(query),
+            Command::ClearSearch => self.set_search(String::new()),
             Command::Clone(dst) => match self.selected_name() {
                 Some(source) => self.clone_vm(source, dst),
                 None => self.say_warn("no VM selected"),
             },
             Command::Delete => self.ask_confirm(ConfirmAction::Delete),
             Command::Events(scope) => {
-                self.event_scope = scope;
+                if self.event_scope != scope {
+                    self.event_scope = scope;
+                    self.event_files = None;
+                    self.event_stamp = None;
+                    self.events = Arc::default();
+                    self.filter_events();
+                }
                 self.go_tab(Tab::Events);
-                self.reload_events();
                 self.say(format!("events: {}", self.event_scope.label()));
             }
             Command::Help => self.toggle_help(),
@@ -859,12 +1134,10 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => {
-                if !self.search.is_empty() {
-                    self.search.clear();
-                    self.rebuild_visible_keep();
-                    self.say("search cleared");
-                } else if self.tab == Tab::Help {
+                if self.tab == Tab::Help {
                     self.toggle_help();
+                } else if !self.search_text().is_empty() {
+                    self.set_search(String::new());
                 }
             }
             KeyCode::Char('?') => self.toggle_help(),
@@ -892,10 +1165,7 @@ impl App {
                     self.go_tab(tab);
                 }
             }
-            KeyCode::Char('r') => {
-                self.refresh();
-                self.say("refreshed");
-            }
+            KeyCode::Char('r') => self.run_command(Command::Refresh),
             KeyCode::Char(' ') => {
                 self.paused = !self.paused;
                 self.say(if self.paused {
@@ -906,7 +1176,11 @@ impl App {
             }
             KeyCode::Char('/') => self.open_input(
                 InputKind::Search,
-                "Search VMs (name, status, profile, port)",
+                match self.tab {
+                    Tab::Events => "Search events (VM, event, details)",
+                    Tab::Share => "Search transfer files",
+                    _ => "Search VMs (name, status, profile, port)",
+                },
             ),
             KeyCode::Char('e') => self.go_tab(Tab::Events),
             KeyCode::Char('m') => self.go_tab(Tab::Monitor),
@@ -946,25 +1220,16 @@ impl App {
                 KeyCode::Down | KeyCode::Char('j') => self.move_vm_selection(1, true),
                 KeyCode::Up | KeyCode::Char('k') => self.move_vm_selection(-1, true),
                 KeyCode::Char('g') | KeyCode::Home => self.select_vm_index(0),
-                KeyCode::Char('G') | KeyCode::End => {
-                    if !self.visible.is_empty() {
-                        self.select_vm_index(self.visible.len() - 1);
-                    }
-                }
-                KeyCode::PageUp => self.move_vm_selection(-(VM_PAGE as isize), false),
-                KeyCode::PageDown => self.move_vm_selection(VM_PAGE as isize, false),
+                KeyCode::Char('G') | KeyCode::End => self.select_vm_index(usize::MAX),
+                KeyCode::PageUp => self.move_vm_selection(-(self.vm_page as isize), false),
+                KeyCode::PageDown => self.move_vm_selection(self.vm_page as isize, false),
                 KeyCode::Enter => self.start_selected(),
                 _ => {}
             },
-            Tab::Events => self.handle_scroll_key(key, TEXT_PAGE, |app, k| {
-                if let KeyCode::Char('a') = k {
-                    app.event_scope = app.event_scope.toggle();
-                    app.reload_events();
-                    app.event_scroll.bottom();
-                    let msg = format!("events: {}", app.event_scope.label());
-                    app.say(msg);
-                }
-            }),
+            Tab::Events if key.code == KeyCode::Char('a') => {
+                self.run_command(Command::Events(self.event_scope.toggle()));
+            }
+            Tab::Events => Self::scroll(&mut self.event_scroll, key.code),
             Tab::Logs => match key.code {
                 KeyCode::Char(']') | KeyCode::Char('t') => {
                     self.log_kind = self.log_kind.next();
@@ -978,57 +1243,45 @@ impl App {
                     self.reload_logs();
                     self.say(format!("log: {}", self.log_kind.label()));
                 }
-                KeyCode::Down | KeyCode::Char('j') => self.log_scroll.down(),
-                KeyCode::Up | KeyCode::Char('k') => self.log_scroll.up(),
-                KeyCode::PageDown => self.log_scroll.page_down(),
-                KeyCode::PageUp => self.log_scroll.page_up(),
-                KeyCode::Char('g') | KeyCode::Home => self.log_scroll.top(),
-                KeyCode::Char('G') | KeyCode::End => self.log_scroll.bottom(),
-                _ => {}
+                code => Self::scroll(&mut self.log_scroll, code),
             },
-            Tab::Help => match key.code {
-                KeyCode::Down | KeyCode::Char('j') => self.help_scroll.down(),
-                KeyCode::Up | KeyCode::Char('k') => self.help_scroll.up(),
-                KeyCode::PageDown => self.help_scroll.page_down(),
-                KeyCode::PageUp => self.help_scroll.page_up(),
-                KeyCode::Char('g') | KeyCode::Home => self.help_scroll.top(),
-                KeyCode::Char('G') | KeyCode::End => self.help_scroll.bottom(),
-                _ => {}
-            },
-            Tab::Share => match key.code {
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if self.share_selected + 1 < self.share_files.len() {
-                        self.share_selected += 1;
+            Tab::Help => Self::scroll(&mut self.help_scroll, key.code),
+            Tab::Share => {
+                let last = if self.loading_files() {
+                    usize::MAX
+                } else {
+                    self.share_rows.len().saturating_sub(1)
+                };
+                let delta = match key.code {
+                    KeyCode::Down | KeyCode::Char('j') => 1,
+                    KeyCode::Up | KeyCode::Char('k') => -1,
+                    KeyCode::PageUp => -(self.share_page as isize),
+                    KeyCode::PageDown => self.share_page as isize,
+                    KeyCode::Char('g') | KeyCode::Home => {
+                        self.share_selected = 0;
+                        return;
                     }
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.share_selected = self.share_selected.saturating_sub(1);
-                }
-                KeyCode::Char('g') | KeyCode::Home => self.share_selected = 0,
-                KeyCode::Char('G') | KeyCode::End => {
-                    self.share_selected = self.share_files.len().saturating_sub(1);
-                }
-                _ => {}
-            },
+                    KeyCode::Char('G') | KeyCode::End => {
+                        self.share_selected = last;
+                        return;
+                    }
+                    _ => return,
+                };
+                self.share_selected = self.share_selected.saturating_add_signed(delta).min(last);
+            }
             Tab::Monitor => {}
         }
     }
 
-    fn handle_scroll_key(
-        &mut self,
-        key: KeyEvent,
-        page: usize,
-        extra: impl FnOnce(&mut Self, KeyCode),
-    ) {
-        let _ = page;
-        match key.code {
-            KeyCode::Down | KeyCode::Char('j') => self.event_scroll.down(),
-            KeyCode::Up | KeyCode::Char('k') => self.event_scroll.up(),
-            KeyCode::PageDown => self.event_scroll.page_down(),
-            KeyCode::PageUp => self.event_scroll.page_up(),
-            KeyCode::Char('g') | KeyCode::Home => self.event_scroll.top(),
-            KeyCode::Char('G') | KeyCode::End => self.event_scroll.bottom(),
-            code => extra(self, code),
+    fn scroll(scroll: &mut Scroll, code: KeyCode) {
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => scroll.down(),
+            KeyCode::Up | KeyCode::Char('k') => scroll.up(),
+            KeyCode::PageDown => scroll.page_down(),
+            KeyCode::PageUp => scroll.page_up(),
+            KeyCode::Char('g') | KeyCode::Home => scroll.top(),
+            KeyCode::Char('G') | KeyCode::End => scroll.bottom(),
+            _ => {}
         }
     }
 
@@ -1294,6 +1547,31 @@ mod tests {
     }
 
     #[test]
+    fn initial_scan_handles_early_keys_and_paused_manual_refresh() {
+        let root = temp_root("slow-scan");
+        write_vm(&root, "alpha", 2222);
+        write_vm(&root, "beta", 2223);
+        let mut app = App::with_paths(Paths::rooted(&root));
+        app.last_host_refresh = Instant::now();
+        assert!(app.loading_vms());
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::End);
+        finish_job(&mut app);
+        assert_eq!(app.selected_name().as_deref(), Some("beta"));
+        app.refresh();
+        assert!(!app.loading_vms());
+        write_vm(&root, "aardvark", 2224);
+        press(&mut app, KeyCode::Char('r'));
+        press(&mut app, KeyCode::Char('r'));
+        finish_job(&mut app);
+        assert!(app.paused);
+        assert_eq!(app.selected, 2);
+        assert_eq!(app.selected_name().as_deref(), Some("beta"));
+        assert!(!app.tick());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn pause_is_scoped_to_the_live_process() {
         let (mut app, root) = make_app("qmp-pause");
         let vm = &mut app.vms[0];
@@ -1313,7 +1591,7 @@ mod tests {
     fn idle_tick_redraws_once_for_finished_probe() {
         let (mut app, root) = make_app("probe");
         app.paused = true;
-        app.host_probe = Some(std::thread::spawn(HostSnapshot::default));
+        app.host_probe = Some(std::thread::spawn(|| (None, HostSnapshot::default())));
         let deadline = Instant::now() + Duration::from_secs(2);
         while !app.tick() {
             assert!(Instant::now() < deadline);
@@ -1529,6 +1807,8 @@ mod tests {
         assert!(root.join("vms/alpha").exists());
         press(&mut app, KeyCode::Char('d'));
         press(&mut app, KeyCode::Char('y'));
+        assert!(app.busy().is_some());
+        finish_job(&mut app);
         assert!(!root.join("vms/alpha").exists());
         assert_eq!(app.vms.len(), 1);
         assert_eq!(app.selected_name().as_deref(), Some("beta"));
@@ -1537,7 +1817,7 @@ mod tests {
 
     fn finish_job(app: &mut App) {
         let start = Instant::now();
-        while app.busy().is_some() {
+        while app.pending_work() {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(5));
             app.tick();
@@ -1666,11 +1946,51 @@ mod tests {
         assert_eq!(app.events[0].event, "started");
         press(&mut app, KeyCode::Char('a'));
         assert_eq!(app.event_scope, EventScope::All);
+        finish_job(&mut app);
         assert_eq!(app.events.len(), 2);
         assert_eq!(app.events[1].vm, "beta");
         press(&mut app, KeyCode::Char('a'));
         assert_eq!(app.events.len(), 1);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn event_search_and_scans_do_not_change_the_vm_or_leak_between_scopes() {
+        let (mut app, root) = make_app("events-update");
+        app.paused = true;
+        let alpha = root.join("vms/alpha/events.jsonl");
+        let beta = root.join("vms/beta/events.jsonl");
+        fs::write(&alpha, "alpha started\n").unwrap();
+        app.execute_palette("search alpha");
+        app.execute_palette("events all");
+        finish_job(&mut app);
+        assert_eq!(app.event_scroll.len(), 1);
+        app.execute_palette("search FAILED");
+        assert!(app.event_scroll.is_empty());
+        assert_eq!(app.selected_name().as_deref(), Some("alpha"));
+        fs::write(&beta, "beta failed\n").unwrap();
+        app.refresh();
+        finish_job(&mut app);
+        assert_eq!(app.event_scroll.len(), 1);
+        assert_eq!(app.events[app.event_rows[0]].vm, "beta");
+        let replacement = root.join("new");
+        fs::write(&replacement, "beta passed\n").unwrap();
+        fs::rename(replacement, &beta).unwrap();
+        app.refresh();
+        finish_job(&mut app);
+        assert!(app.event_scroll.is_empty());
+        fs::remove_file(beta).unwrap();
+        app.refresh();
+        finish_job(&mut app);
+        assert_eq!(app.events.len(), 1);
+        app.refresh();
+        press(&mut app, KeyCode::Char('a'));
+        finish_job(&mut app);
+        assert_eq!(app.event_scope, EventScope::Selected);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.event_scroll.len(), 1);
+        assert_eq!(app.search, "alpha");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1727,7 +2047,11 @@ mod tests {
         fs::write(root.join("transfer/b.bin"), b"bb").unwrap();
         press(&mut app, KeyCode::Char('5'));
         assert_eq!(app.tab, Tab::Share);
+        press(&mut app, KeyCode::End);
+        finish_job(&mut app);
         assert_eq!(app.share_files.len(), 2);
+        assert_eq!(app.share_selected, 1);
+        press(&mut app, KeyCode::Home);
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.share_selected, 1);
         press(&mut app, KeyCode::Char('j'));
@@ -1736,6 +2060,21 @@ mod tests {
         assert_eq!(app.share_selected, 0);
         press(&mut app, KeyCode::Char('G'));
         assert_eq!(app.share_selected, 1);
+        fs::write(root.join("transfer/A.bin"), b"new").unwrap();
+        app.refresh();
+        finish_job(&mut app);
+        assert_eq!(app.share_selected, 2);
+        assert_eq!(app.share_files[2].name, "b.bin");
+        fs::write(root.join("transfer/b.bin"), b"resized").unwrap();
+        app.refresh();
+        finish_job(&mut app);
+        assert_eq!(app.share_files[2].size, 7);
+        app.execute_palette("search B.BIN");
+        assert_eq!(app.share_rows, [2]);
+        assert_eq!(app.share_selected, 0);
+        assert_eq!(app.visible.len(), 2);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.share_rows.len(), 3);
         press(&mut app, KeyCode::Char('g'));
         assert_eq!(app.share_selected, 0);
         let _ = fs::remove_dir_all(&root);

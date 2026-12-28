@@ -4,15 +4,14 @@
 //! it forwards key presses to [`App::handle_key`], calls [`App::tick`] for
 //! periodic refreshes and renders [`ui::draw`] with ratatui.
 
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use hayate_tui::app::App;
 use hayate_tui::ui;
 use std::io::{ErrorKind, IsTerminal};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const POLL_MS: u64 = 200;
-const WATCHDOG_MS: u64 = 50;
 const WATCHDOG_GRACE_MS: u64 = 250;
 
 const USAGE: &str = "\
@@ -144,11 +143,11 @@ fn capture_termios() -> Option<libc::termios> {
 fn terminal_hung_up() -> bool {
     let mut fd = libc::pollfd {
         fd: libc::STDIN_FILENO,
-        events: libc::POLLIN,
+        events: 0,
         revents: 0,
     };
     // SAFETY: `poll` reads/writes the single valid `pollfd` we pass.
-    let rc = unsafe { libc::poll(&mut fd, 1, 0) };
+    let rc = unsafe { libc::poll(&mut fd, 1, POLL_MS as libc::c_int) };
     rc > 0 && (fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
 }
 
@@ -178,7 +177,6 @@ fn emergency_restore(saved: Option<&libc::termios>) {
 /// watchdog notices both and restores the terminal before exiting.
 fn spawn_watchdog(saved: Option<libc::termios>) {
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(WATCHDOG_MS));
         if terminal_hung_up() {
             emergency_restore(saved.as_ref());
             // SAFETY: immediate exit; the terminal has already been restored.
@@ -199,6 +197,8 @@ fn spawn_watchdog(saved: Option<libc::termios>) {
 fn run_app(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
     let mut app = App::new();
     let mut redraw = true;
+    let mut size = (0, 0);
+    let mut probe_ms = 1;
     loop {
         if (app.should_quit && app.busy().is_none()) || STOP_REQUESTED.load(Ordering::SeqCst) {
             break;
@@ -219,23 +219,69 @@ fn run_app(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
             redraw = true;
         }
         if redraw {
-            terminal.draw(|frame| ui::draw(frame, &app))?;
+            terminal.draw(|frame| {
+                let area = frame.area();
+                if size != (area.width, area.height) {
+                    size = (area.width, area.height);
+                    ui::resize(&mut app, area.width, area.height);
+                }
+                ui::draw(frame, &app);
+            })?;
             redraw = false;
         }
-        match event::poll(Duration::from_millis(POLL_MS)) {
-            Ok(true) => match event::read() {
+        let timeout = if app.pending_work() {
+            probe_ms
+        } else {
+            POLL_MS
+        };
+        match event::poll(Duration::from_millis(timeout)) {
+            Ok(true) => {}
+            Ok(false) => {
+                redraw |= app.tick();
+                probe_ms = if redraw || timeout == POLL_MS {
+                    1
+                } else {
+                    (timeout * 2).min(25)
+                };
+                continue;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+        probe_ms = 1;
+        let start = Instant::now();
+        loop {
+            match event::read() {
                 Ok(Event::Key(key)) if key.kind == KeyEventKind::Press && !app.should_quit => {
+                    if size.0 < ui::MIN_WIDTH || size.1 < ui::MIN_HEIGHT {
+                        if key.code == KeyCode::Char('q')
+                            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                                && key.code == KeyCode::Char('c'))
+                        {
+                            app.should_quit = true;
+                        }
+                        break;
+                    }
                     app.handle_key(key);
                     redraw = true;
+                    if !matches!(
+                        key.code,
+                        KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k')
+                    ) {
+                        break;
+                    }
                 }
-                Ok(Event::Resize(..) | Event::FocusGained) => redraw = true,
-                Ok(_) => {}
-                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Ok(Event::Resize(..) | Event::FocusGained) => {
+                    redraw = true;
+                    break;
+                }
+                Ok(_) => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => break,
                 Err(err) => return Err(err.into()),
-            },
-            Ok(false) => {}
-            Err(err) if err.kind() == ErrorKind::Interrupted => {}
-            Err(err) => return Err(err.into()),
+            }
+            if start.elapsed() >= Duration::from_millis(8) || !event::poll(Duration::ZERO)? {
+                break;
+            }
         }
         redraw |= app.tick();
     }

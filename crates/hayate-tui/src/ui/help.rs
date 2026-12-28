@@ -19,7 +19,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(" Keyboard reference  ", theme::bold()),
         Span::styled(
             format!(
-                "scroll {}  ·  j/k PgUp/PgDn Home/End  ·  Esc or ? to leave",
+                "{}%  ·  j/k PgUp/PgDn Home/End  ·  Esc or ? to leave",
                 app.help_scroll.percent()
             ),
             theme::dim(),
@@ -28,12 +28,14 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     .block(super::pane_block(" Help ", true));
     frame.render_widget(header, chunks[0]);
 
-    let lines = help_lines();
-    let body = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
+    let body = body()
         .scroll((app.help_scroll.offset().min(u16::MAX as usize) as u16, 0))
         .block(super::pane_block(" Keys & commands ", false));
     frame.render_widget(body, chunks[1]);
+}
+
+pub(super) fn body() -> Paragraph<'static> {
+    Paragraph::new(help_lines()).wrap(Wrap { trim: false })
 }
 
 /// All help text lines rendered in the Help tab.
@@ -54,17 +56,12 @@ pub fn help_lines() -> Vec<Line<'static>> {
         lines.push(binding(keys, action));
     }
     lines.push(Line::default());
-    lines.push(section("Command palette (press : or ? then commands)"));
+    lines.push(section("Command palette (press : then type a command)"));
     for command in PALETTE_COMMANDS {
         lines.push(Line::from(Span::styled(
             format!("  :{command}"),
             theme::accent(),
         )));
-    }
-    lines.push(Line::default());
-    lines.push(section("Quick reference (shared key table)"));
-    for (keys, action) in hayate_input::shortcuts::TUI_KEYS {
-        lines.push(binding(keys, action));
     }
     lines.push(Line::default());
     lines.push(section("Editing inside input dialogs"));
@@ -87,7 +84,10 @@ const GLOBAL_KEYS: &[(&str, &str)] = &[
     ("Ctrl+C", "quit from any dialog, finishing pending VM work"),
     ("r", "refresh VM list and metrics now"),
     ("Space", "pause / resume automatic refresh"),
-    ("/", "search VMs (filters list, events and share)"),
+    (
+        "/",
+        "search events on Events, files on Share, VMs elsewhere",
+    ),
     (
         "f",
         "cycle status filter: all → running → stopped → problems",
@@ -108,14 +108,14 @@ const TAB_KEYS: &[(&str, &str)] = &[
     ),
     ("3", "Events — lifecycle event stream (all or selected VM)"),
     ("4", "Logs — serial / QEMU / runner / events log tail"),
-    ("5", "Share — files in the host share directory"),
+    ("5", "Share — files in the host transfer directory"),
     ("6", "Help — this keyboard reference"),
 ];
 
 const TAB_LOCAL_KEYS: &[(&str, &str)] = &[
     ("j / k or ↓ / ↑", "move selection or scroll text"),
     ("g / G or Home / End", "jump to first / last item"),
-    ("PgUp / PgDn", "page through VMs or scroll text by a screen"),
+    ("PgUp / PgDn", "move one screen through VMs, files or text"),
     ("Enter", "start selected VM (VMs tab)"),
     ("s", "start selected VM in the background"),
     ("P / R", "pause / resume selected VM (keeps its RAM)"),
@@ -155,7 +155,7 @@ const INPUT_KEYS: &[(&str, &str)] = &[
 
 const TIPS: &[&str] = &[
     "Space pauses sampling so the trend charts hold still while you inspect them.",
-    "Search text filters the VMs list and the Events tab at the same time.",
+    "Searching events or files does not change the selected VM.",
     "Clone copies disk images with reflink when the filesystem supports it.",
     "Logs follow the newest content automatically until you scroll up.",
 ];

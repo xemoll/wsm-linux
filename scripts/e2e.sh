@@ -146,7 +146,10 @@ assert d["guest_ssh_port"] == 3022
 assert "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:3022" in a
 available = min(d["host"]["memory_available_mib"], d["host"]["memory_total_mib"])
 expected = min(2048, (available - 2048) // 256 * 256)
-assert d["vcpus"] == 2 and d["memory_mib"] == expected >= 1024, (d["vcpus"], d["memory_mib"], available)
+assert d["vcpus"] == min(2, d["host"]["cores"]) >= 1, d["host"]
+assert len(d["affinity"]["vcpu"]) == d["vcpus"]
+assert all(group and set(group) <= os.sched_getaffinity(0) for group in d["affinity"]["vcpu"])
+assert d["memory_mib"] == expected >= 1024, (d["memory_mib"], available)
 assert a[a.index("-m") + 1] == f"{expected}M"
 if expected < 2048:
     assert any("memory clamped" in warning for warning in d["warnings"])
@@ -183,7 +186,8 @@ echo "$STATUS" | jqpy '
 v, m = d["vm"], d.get("metrics") or {}
 assert v["alive"] is True, v
 with open(os.path.join(os.environ["HAYATE_DATA_DIR"], "vms/demo/plan.json")) as plan:
-    assert v["vcpus"] == 2 and v["memory_mib"] == json.load(plan)["memory_mib"]
+    saved = json.load(plan)
+    assert v["vcpus"] == saved["vcpus"] and v["memory_mib"] == saved["memory_mib"]
 assert v["profile"] == "kaze"
 assert m.get("threads", 0) >= 3, m
 assert m.get("rss_kib", 0) > 0, m

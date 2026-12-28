@@ -4,7 +4,6 @@
 #include "util.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -29,10 +28,6 @@ namespace hayate {
 
 namespace {
 
-volatile sig_atomic_t g_stop_signal = 0;
-
-void on_signal(int sig) { g_stop_signal = sig; }
-
 struct AffinityRule {
     std::string mode = "vcpu";
     std::vector<std::vector<int>> vcpu;
@@ -54,24 +49,29 @@ struct EventLog {
     }
 };
 
-bool parse_affinity(const JsonValue& plan, AffinityRule& rule) {
+void parse_affinity(const JsonValue& plan, AffinityRule& rule) {
     const JsonValue* aff = plan.find("affinity");
-    if (!aff || !aff->is_object()) return false;
+    cpu_set_t allowed;
+    if (!aff || !aff->is_object() || ::sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return;
+    auto allowed_cpus = [&](const JsonValue& values) {
+        std::vector<int> cpus;
+        if (!values.is_array()) return cpus;
+        for (const auto& value : values.as_array()) {
+            const auto cpu = value.as_int(-1);
+            if (cpu >= 0 && cpu < CPU_SETSIZE && CPU_ISSET(cpu, &allowed)) cpus.push_back(static_cast<int>(cpu));
+        }
+        return cpus;
+    };
     rule.mode = aff->find("mode") ? aff->find("mode")->as_string("vcpu") : "vcpu";
     if (const JsonValue* vc = aff->find("vcpu"); vc && vc->is_array()) {
-        for (const auto& e : vc->as_array()) {
-            std::vector<int> cpus;
-            if (e.is_array()) for (const auto& c : e.as_array()) cpus.push_back(static_cast<int>(c.as_int()));
-            rule.vcpu.push_back(std::move(cpus));
-        }
+        for (const auto& group : vc->as_array()) rule.vcpu.push_back(allowed_cpus(group));
     }
     if (const JsonValue* em = aff->find("emulator"); em && em->is_array()) {
-        for (const auto& c : em->as_array()) rule.emulator.push_back(static_cast<int>(c.as_int()));
+        rule.emulator = allowed_cpus(*em);
     }
     if (const JsonValue* io = aff->find("iothread"); io && io->is_array()) {
-        for (const auto& c : io->as_array()) rule.iothread.push_back(static_cast<int>(c.as_int()));
+        rule.iothread = allowed_cpus(*io);
     }
-    return true;
 }
 
 bool apply_affinity_to_tid(int tid, const std::vector<int>& cpus) {
@@ -84,7 +84,7 @@ bool apply_affinity_to_tid(int tid, const std::vector<int>& cpus) {
     return ::sched_setaffinity(tid, sizeof(set), &set) == 0;
 }
 
-std::vector<int> cpus_for_comm(const std::string& comm, const AffinityRule& rule, bool& is_vcpu, int& vcpu_idx) {
+const std::vector<int>& cpus_for_comm(const std::string& comm, const AffinityRule& rule, bool& is_vcpu, int& vcpu_idx) {
     is_vcpu = false;
     vcpu_idx = -1;
     if (comm.rfind("CPU ", 0) == 0) {
@@ -131,15 +131,8 @@ void scan_and_pin(pid_t pid, const AffinityRule& rule, std::set<int>& seen, PinS
         if (comm.empty()) continue;
         bool is_vcpu = false;
         int vcpu_idx = -1;
-        std::vector<int> cpus;
-        if (rule.mode == "full") {
-            cpus = cpus_for_comm(comm, rule, is_vcpu, vcpu_idx);
-        } else {
-            // vcpu-only mode: pin vCPU threads only
-            cpus = cpus_for_comm(comm, rule, is_vcpu, vcpu_idx);
-            if (!is_vcpu) cpus.clear();
-        }
-        if (cpus.empty()) continue;
+        const auto& cpus = cpus_for_comm(comm, rule, is_vcpu, vcpu_idx);
+        if (cpus.empty() || (!is_vcpu && rule.mode != "full")) continue;
         if (apply_affinity_to_tid(tid, cpus)) {
             seen.insert(tid);
             ++pinned_now;
@@ -260,9 +253,8 @@ int runner_cli(int argc, char** argv) {
     std::string qemu_log = a.get("qemu-log", plan_dir + "/qemu.log");
     EventLog events{events_file};
 
-    std::string aff_mode = a.get("affinity", "auto");
     AffinityRule rule;
-    if (aff_mode != "off") parse_affinity(plan, rule);
+    if (a.get("affinity", "auto") != "off") parse_affinity(plan, rule);
 
     std::string qmp;
     if (const JsonValue* value = plan.find("qmp"); value && value->is_string()) qmp = value->as_string();
@@ -319,13 +311,24 @@ int runner_cli(int argc, char** argv) {
     for (auto& s : qargv) cargv.push_back(s.data());
     cargv.push_back(nullptr);
 
+    sigset_t signals, previous_mask;
+    ::sigemptyset(&signals);
+    for (int signal : {SIGCHLD, SIGTERM, SIGINT, SIGHUP}) ::sigaddset(&signals, signal);
+    if (::sigprocmask(SIG_BLOCK, &signals, &previous_mask) != 0) {
+        std::perror("sigprocmask");
+        ::close(log_fd);
+        return 1;
+    }
+    for (int signal : {SIGCHLD, SIGTERM, SIGINT, SIGHUP}) ::signal(signal, SIG_DFL);
     pid_t pid = ::fork();
     if (pid < 0) {
         std::fprintf(stderr, "fork failed: %s\n", std::strerror(errno));
+        ::sigprocmask(SIG_SETMASK, &previous_mask, nullptr);
         ::close(log_fd);
         return 1;
     }
     if (pid == 0) {
+        ::sigprocmask(SIG_SETMASK, &previous_mask, nullptr);
         ::setsid();
         int devnull = ::open("/dev/null", O_RDONLY);
         if (devnull >= 0) {
@@ -336,23 +339,12 @@ int runner_cli(int argc, char** argv) {
         ::dup2(log_fd, STDERR_FILENO);
         if (log_fd > 2) ::close(log_fd);
         if (::chdir(plan_dir.c_str()) != 0) { /* keep cwd */ }
-        // Reset signal dispositions to default in the child.
-        ::signal(SIGTERM, SIG_DFL);
-        ::signal(SIGINT, SIG_DFL);
-        ::signal(SIGHUP, SIG_DFL);
         ::execvp(cargv[0], cargv.data());
         std::fprintf(stderr, "hayate-engine: exec %s failed: %s\n", cargv[0], std::strerror(errno));
         _exit(127);
     }
     ::close(log_fd);
 
-    struct sigaction sa {};
-    sa.sa_handler = on_signal;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    ::sigaction(SIGTERM, &sa, nullptr);
-    ::sigaction(SIGINT, &sa, nullptr);
-    ::sigaction(SIGHUP, &sa, nullptr);
     ::signal(SIGPIPE, SIG_IGN);
 
     int64_t started_at = unix_time_now();
@@ -374,37 +366,31 @@ int runner_cli(int argc, char** argv) {
 
     std::set<int> seen;
     PinStats stats;
+    using namespace std::chrono;
+    const auto start_time = steady_clock::now();
+    auto next_scan = start_time + milliseconds(30);
+    auto kill_at = steady_clock::time_point::max();
     bool term_sent = false;
-    auto term_time = std::chrono::steady_clock::now();
-    auto start_time = std::chrono::steady_clock::now();
-    auto next_scan = start_time + std::chrono::milliseconds(30);
     int status = 0;
-    bool exited = false;
     bool marked_running = false;
-    const bool vcpu_only_mode = (rule.mode != "full");
-    const int expected_vcpus = static_cast<int>(rule.vcpu.size());
+    const bool housekeeping = rule.mode == "full" && (!rule.emulator.empty() || !rule.iothread.empty());
+    const auto expected_vcpus = std::count_if(rule.vcpu.begin(), rule.vcpu.end(), [](const auto& cpus) { return !cpus.empty(); });
+    bool scan_threads = housekeeping || expected_vcpus > 0;
 
-    while (!exited) {
+    while (true) {
         pid_t wr = ::waitpid(pid, &status, WNOHANG);
-        if (wr == pid) {
-            exited = true;
+        if (wr == pid) break;
+        if (wr < 0) {
+            if (errno == EINTR) continue;
+            std::perror("waitpid");
+            status = 1 << 8;
             break;
         }
-        if (wr < 0 && errno != EINTR) {
-            exited = true;
-            status = 0;
-            break;
-        }
-        auto now = std::chrono::steady_clock::now();
-        const bool all_vcpus_pinned = vcpu_only_mode && expected_vcpus > 0 && stats.pinned_vcpu >= expected_vcpus;
-        if (aff_mode != "off" && !all_vcpus_pinned && now >= next_scan) {
+        const auto now = steady_clock::now();
+        if (scan_threads && !term_sent && now >= next_scan) {
             scan_and_pin(pid, rule, seen, stats, events, true);
-            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count();
-            if (rule.mode == "full") {
-                next_scan = now + (elapsed_ms < 3000 ? std::chrono::milliseconds(100) : std::chrono::milliseconds(1000));
-            } else {
-                next_scan = now + (elapsed_ms < 3000 ? std::chrono::milliseconds(100) : std::chrono::milliseconds(500));
-            }
+            scan_threads = housekeeping || stats.pinned_vcpu < expected_vcpus;
+            next_scan = now + milliseconds(now - start_time < seconds(3) ? 100 : housekeeping ? 1000 : 500);
         }
         if (!marked_running && !term_sent) {
             const bool vcpus_ready = (stats.pinned_vcpu > 0);
@@ -424,31 +410,43 @@ int runner_cli(int argc, char** argv) {
                 events.write_line(ev);
             }
         }
-        if (g_stop_signal != 0) {
-            if (!term_sent) {
-                term_sent = true;
-                term_time = now;
-                ::kill(pid, SIGTERM);
-                JsonWriter ev;
-                ev.begin_object();
-                ev.kv("ts", unix_time_now());
-                ev.kv("event", "signal");
-                ev.kv("signal", static_cast<int>(g_stop_signal));
-                ev.end_object();
-                events.write_line(ev);
-                write_state(state_file, "stopping", plan, ::getpid(), pid, started_at, started_iso, plan_file, -1, -1, 0);
-            } else if (std::chrono::duration_cast<std::chrono::seconds>(now - term_time).count() >= 10) {
-                ::kill(pid, SIGKILL);
+        if (term_sent && now >= kill_at) {
+            ::kill(pid, SIGKILL);
+            kill_at = steady_clock::time_point::max();
+        }
+        auto deadline = now + seconds(30);
+        if (term_sent) deadline = std::min(deadline, kill_at);
+        else {
+            if (scan_threads) deadline = std::min(deadline, next_scan);
+            if (!marked_running && !qmp.empty()) {
+                deadline = std::min(deadline, now + milliseconds(now - start_time < seconds(3) ? 40 : 250));
             }
         }
-        ::usleep(40 * 1000);
-    }
-    // Reap if waitpid in loop broke weirdly.
-    if (!exited) {
-        ::waitpid(pid, &status, 0);
-    }
-    if (aff_mode != "off" && !rule.vcpu.empty() && stats.pinned_vcpu == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 127) {
-        // exec failed, nothing to do
+        const auto delay = std::max<int64_t>(0, ceil<milliseconds>(deadline - steady_clock::now()).count());
+        const timespec timeout{delay / 1000, (delay % 1000) * 1000000};
+        int received = ::sigtimedwait(&signals, nullptr, &timeout);
+        if (received < 0 && errno != EAGAIN && errno != EINTR) {
+            sigset_t pending;
+            if (!term_sent && ::sigpending(&pending) == 0) {
+                for (int signal : {SIGTERM, SIGINT, SIGHUP}) {
+                    if (::sigismember(&pending, signal) == 1) received = signal;
+                }
+            }
+            if (received < 0) ::usleep(40000);
+        }
+        if (!term_sent && (received == SIGTERM || received == SIGINT || received == SIGHUP)) {
+            term_sent = true;
+            kill_at = steady_clock::now() + seconds(10);
+            ::kill(pid, SIGTERM);
+            JsonWriter ev;
+            ev.begin_object();
+            ev.kv("ts", unix_time_now());
+            ev.kv("event", "signal");
+            ev.kv("signal", received);
+            ev.end_object();
+            events.write_line(ev);
+            write_state(state_file, "stopping", plan, ::getpid(), pid, started_at, started_iso, plan_file, -1, -1, 0);
+        }
     }
 
     int exit_code = -1;

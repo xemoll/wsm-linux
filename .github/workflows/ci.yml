@@ -64,6 +64,11 @@ jobs:
           done
           archive=$(awk 'NR == 1 { print $2 }' dist/SHA256SUMS)
           tar -xzf "dist/$archive" -C "$RUNNER_TEMP/source" --strip-components=1
+          for doc in README.md LICENSE NOTICE docs/*.md; do
+            cmp "$doc" "$RUNNER_TEMP/bin-test/$doc"
+            cmp "$doc" "$RUNNER_TEMP/source/$doc"
+            cmp "$doc" "$RUNNER_TEMP/install/usr/share/doc/hayate/$doc"
+          done
           cmake -S "$RUNNER_TEMP/source/engine" -B "$RUNNER_TEMP/check-engine" -DHAYATE_NATIVE=OFF
           cargo metadata --locked --no-deps --manifest-path "$RUNNER_TEMP/source/Cargo.toml" --format-version 1 >/dev/null
           "$RUNNER_TEMP/install/usr/bin/hayate" --version

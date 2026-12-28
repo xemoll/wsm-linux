@@ -9,7 +9,9 @@
 #include <cstdlib>
 #include <climits>
 #include <cstring>
+#include <fstream>
 #include <map>
+#include <sched.h>
 #include <set>
 #include <sstream>
 #include <sys/stat.h>
@@ -37,9 +39,8 @@ std::string parse_os_release() {
 }
 
 void parse_cpuinfo(Host& h) {
-    std::string content = read_file("/proc/cpuinfo");
     bool got_model = false, got_vendor = false, got_flags = false;
-    std::istringstream in(content);
+    std::ifstream in("/proc/cpuinfo");
     std::string line;
     while (std::getline(in, line)) {
         auto colon = line.find(':');
@@ -69,6 +70,7 @@ void parse_cpuinfo(Host& h) {
                 else if (f == "pcid") h.has_pcid = true;
             }
         }
+        if (got_model && got_vendor && got_flags) break;
     }
 }
 
@@ -93,7 +95,13 @@ void parse_meminfo(Host& h) {
 
 void parse_topology(Host& h) {
     std::vector<int> online;
-    {
+    cpu_set_t allowed;
+    if (::sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (CPU_ISSET(cpu, &allowed)) online.push_back(cpu);
+        }
+    }
+    if (online.empty()) {
         std::string s = read_file("/sys/devices/system/cpu/online");
         if (!s.empty()) online = parse_cpu_list(s);
     }
@@ -238,11 +246,11 @@ void probe_home_disk(Host& h) {
     if (rot == "1") h.disk_rotational = true;
 }
 
-Host probe_host() {
-    static bool static_ready = false;
+Host probe_host(ProbeScope scope) {
+    static bool cpu_ready = false;
+    static bool full_ready = false;
     static Host cached_static;
-    if (!static_ready) {
-        cached_static.os_pretty = parse_os_release();
+    if (!cpu_ready) {
         struct utsname u {};
         if (::uname(&u) == 0) {
             cached_static.kernel = u.release;
@@ -250,6 +258,10 @@ Host probe_host() {
         }
         parse_cpuinfo(cached_static);
         parse_topology(cached_static);
+        cpu_ready = true;
+    }
+    if (scope == ProbeScope::Full && !full_ready) {
+        cached_static.os_pretty = parse_os_release();
         for (auto& name : list_dir("/sys/kernel/iommu_groups")) {
             if (!name.empty() && std::isdigit(static_cast<unsigned char>(name[0]))) {
                 ++cached_static.iommu_groups;
@@ -257,7 +269,7 @@ Host probe_host() {
         }
         probe_gpu(cached_static);
         probe_tools(cached_static);
-        static_ready = true;
+        full_ready = true;
     }
 
     Host h = cached_static;
@@ -265,10 +277,11 @@ Host probe_host() {
     parse_meminfo(h);
 
     h.kvm_device = ::access("/dev/kvm", R_OK | W_OK) == 0;
-    h.kvm_loaded = dir_exists("/sys/module/kvm");
-    h.kvm_nested = read_trimmed("/sys/module/kvm/parameters/nested") == "Y";
     h.kvm_ignore_msrs = read_trimmed("/sys/module/kvm/parameters/ignore_msrs");
     h.kvm_report_ignored_msrs = read_trimmed("/sys/module/kvm/parameters/report_ignored_msrs");
+    if (scope == ProbeScope::Scheduling) return h;
+    h.kvm_loaded = dir_exists("/sys/module/kvm");
+    h.kvm_nested = read_trimmed("/sys/module/kvm/parameters/nested") == "Y";
 
     {
         std::string hp1g_total = read_trimmed("/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages");

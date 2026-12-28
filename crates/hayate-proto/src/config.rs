@@ -291,7 +291,7 @@ impl Config {
 # VM profile: "kaze" (balanced, default), "hayate" (fast: pin emulator/iothreads
 # away from vCPU cores), "shizuku" (low memory, 2 vCPUs, 4 GiB).
 profile = "kaze"
-# vCPUs (0 = profile default: one per physical core).
+# vCPUs (0 = profile default: leave 1 core at 4–7 available cores, 2 at 8+).
 cpus = 0
 # Guest RAM in MiB (0 = profile default, clamped to what the host can spare).
 memory_mib = 0

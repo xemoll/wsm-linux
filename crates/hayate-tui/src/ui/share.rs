@@ -1,4 +1,4 @@
-//! Share tab: files in the host share directory and their ages.
+//! Share tab: files in the host transfer directory and their ages.
 
 use crate::app::App;
 use crate::charts::human_bytes;
@@ -26,34 +26,39 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_summary(frame: &mut Frame, app: &App, area: Rect) {
-    let dir_display = app.paths.data_dir.join("share").display().to_string();
+    let dir = app.paths.data_dir.join("transfer").display().to_string();
+    let width = usize::from(area.width.saturating_sub(4));
+    let dir_display = if dir.chars().count() > width {
+        let tail: String = dir.chars().rev().take(width.saturating_sub(1)).collect();
+        format!("…{}", tail.chars().rev().collect::<String>())
+    } else {
+        dir
+    };
     let lines = vec![
         Line::from(vec![
-            Span::styled(" Host share directory  ", theme::dim()),
+            Span::raw(" "),
             Span::styled(dir_display, theme::bold()),
         ]),
         Line::from(vec![
-            Span::styled(" Files  ", theme::dim()),
-            Span::styled(app.share_files.len().to_string(), theme::bold()),
-            Span::styled(
-                "  — these files appear inside the guest through the share device",
-                theme::dim(),
-            ),
+            Span::styled(" Send to guest: ", theme::dim()),
+            Span::styled("wsm-linux transfer push <vm> <file>", theme::bold()),
         ]),
     ];
     frame.render_widget(
-        Paragraph::new(lines).block(super::pane_block(" Share ", false)),
+        Paragraph::new(lines).block(super::pane_block(" Share · host transfer folder ", false)),
         area,
     );
 }
 
 fn render_list(frame: &mut Frame, app: &App, area: Rect) {
-    if app.share_files.is_empty() {
-        let hint = format!(
-            "no shared files yet — copy files into {}\n\
-             then press r to refresh this list",
-            app.paths.data_dir.join("share").display()
-        );
+    if app.share_rows.is_empty() {
+        let hint = if app.loading_files() {
+            " Reading transfer folder…"
+        } else if app.share_files.is_empty() {
+            " Drop files in this folder, then press r to refresh."
+        } else {
+            " No matching files. Press Esc to clear the search."
+        };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(hint, theme::dim())))
                 .block(super::pane_block(" Files ", true)),
@@ -63,20 +68,27 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let now = SystemTime::now();
+    let (offset, rows) = super::list_window(app.share_selected, app.share_rows.len(), area);
     let items: Vec<ListItem<'static>> = app
-        .share_files
+        .share_rows
         .iter()
-        .enumerate()
-        .map(|(i, file)| share_item(i, file, now))
+        .skip(offset)
+        .take(rows)
+        .map(|&index| share_item(index, &app.share_files[index], now))
         .collect();
     let mut state = ListState::default();
-    state.select(Some(app.share_selected.min(app.share_files.len() - 1)));
+    state.select(Some(app.share_selected - offset));
     frame.render_stateful_widget(
         List::new(items)
             .block(super::pane_block(
-                format!(" Files ({}) ", app.share_files.len()),
+                format!(
+                    " Files ({}/{}) ",
+                    app.share_selected + 1,
+                    app.share_rows.len()
+                ),
                 true,
             ))
+            .highlight_symbol("> ")
             .highlight_style(theme::highlight()),
         area,
         &mut state,
@@ -86,11 +98,11 @@ fn render_list(frame: &mut Frame, app: &App, area: Rect) {
 /// Build one share row: marker, name, byte size, and age.
 pub fn share_item(index: usize, file: &ShareFile, now: SystemTime) -> ListItem<'static> {
     let _ = index;
-    let name = format!("  {}", file.name);
+    let name = super::vms::truncate(&file.name, 34);
     let age = format_age(file.modified, now);
     ListItem::new(Line::from(vec![
         Span::styled(
-            format!("{name:<36}"),
+            format!("{name:<34}"),
             Style::default().add_modifier(Modifier::BOLD),
         ),
         Span::styled(format!("{:>10}  ", human_bytes(file.size)), theme::dim()),

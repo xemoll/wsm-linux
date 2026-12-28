@@ -1,11 +1,11 @@
 # Hayate (疾風) — example configuration.
 # Install to:  ${XDG_CONFIG_HOME:-~/.config}/hayate/config.toml   (`hayate config init`)
 # Every key is optional; the values below are the built-in defaults.
-# CLI flags override this file; environment variables are listed in README.md.
+# CLI flags override this file; environment variables are listed in docs/REFERENCE.md.
 
 # CPU topology profile:
-#   kaze    (wind)     — balanced: all cores, SMT threads for emulation (default)
-#   hayate  (gale)     — maximum: pin every vCPU + iothread to distinct host threads
+#   kaze    (wind)     — balanced: leave 1 core at 4–7 cores, 2 at 8+ (default)
+#   hayate  (gale)     — also pin emulator and I/O threads where possible
 #   shizuku (drizzle)  — small: fewer vCPUs, 4 GiB guest, gentle on a busy desktop
 profile = "kaze"
 

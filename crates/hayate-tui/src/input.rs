@@ -261,6 +261,18 @@ impl Scroll {
         self.clamp();
     }
 
+    pub fn page(&self) -> usize {
+        self.page
+    }
+
+    pub fn set_tail(&mut self, len: usize, page: usize) {
+        let follow = self.at_bottom();
+        self.set_bounds(len, page);
+        if follow {
+            self.bottom();
+        }
+    }
+
     /// Current offset.
     pub fn offset(&self) -> usize {
         self.offset

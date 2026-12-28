@@ -84,14 +84,8 @@ void probe_cpufreq(CpuFreqInfo& cf) {
 }
 
 void plan_core_split(LatencyReport& r, const Host& h) {
-    // Reserve 1 physical core for the Linux host/emulator when we have >= 6 physical cores
-    // (ideal for AMD Ryzen 5 5600 6C/12T so the desktop never stutters).
     const int phys = static_cast<int>(h.cores.size());
-    int guest_cores = phys;
-    if (phys >= 8) guest_cores = phys - 2;
-    else if (phys >= 6) guest_cores = phys - 1;
-    else if (phys >= 4) guest_cores = phys - 1;
-    else guest_cores = std::max(1, phys);
+    const int guest_cores = h.recommended_vcpus();
 
     std::set<int> guest_set;
     for (int i = 0; i < guest_cores && i < phys; ++i) {
@@ -199,7 +193,7 @@ LatencyReport analyze_latency_with_host(const Host& h) {
 }
 
 LatencyReport analyze_latency() {
-    return analyze_latency_with_host(probe_host());
+    return analyze_latency_with_host(probe_host(ProbeScope::Scheduling));
 }
 
 std::string latency_to_json(const LatencyReport& r) {
@@ -331,12 +325,15 @@ int rebalance_cli(int argc, char** argv) {
         threads.push_back({tid, std::move(comm), std::move(allowed), is_vcpu});
     }
 
+    cpu_set_t available;
+    if (::sched_getaffinity(0, sizeof(available), &available) != 0) {
+        std::perror("sched_getaffinity");
+        return 1;
+    }
     std::vector<int> target;
     for (const auto& [cpu, sibs] : siblings) {
-        if (!busy_cpus.count(cpu)) target.push_back(cpu);
+        if (cpu >= 0 && cpu < CPU_SETSIZE && CPU_ISSET(cpu, &available) && !busy_cpus.count(cpu)) target.push_back(cpu);
     }
-    std::sort(target.begin(), target.end());
-    target.erase(std::unique(target.begin(), target.end()), target.end());
 
     cpu_set_t mask;
     CPU_ZERO(&mask);

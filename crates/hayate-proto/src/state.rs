@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub fn parse_vnc_endpoint(vnc: &str) -> Option<(String, u16)> {
@@ -430,25 +430,26 @@ fn plan_hints(dir: &Path) -> (String, i64, i64, i64, String, String) {
     )
 }
 
+pub fn vm_dirs(vms_dir: &Path) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(vms_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| crate::validate_vm_name(name).is_ok())
+        })
+        .map(|entry| entry.path())
+}
+
 /// Discover all VMs under `vms_dir`, sorted by name.
 pub fn list_vms(vms_dir: &Path) -> Vec<VmSummary> {
-    let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(vms_dir) else {
-        return out;
-    };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if entry.file_type().is_ok_and(|kind| kind.is_dir())
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| crate::validate_vm_name(name).is_ok())
-        {
-            if let Some(summary) = summarize_vm(&path) {
-                out.push(summary);
-            }
-        }
-    }
+    let mut out: Vec<_> = vm_dirs(vms_dir)
+        .filter_map(|dir| summarize_vm(&dir))
+        .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }

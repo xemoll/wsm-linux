@@ -156,7 +156,7 @@ fn draw_palette(frame: &mut Frame, line: &InputLine, selected: usize) {
         frame,
         line,
         selected,
-        " Command palette — Enter run · Tab complete · Esc close ",
+        " Command palette · Tab fill · Enter run typed command ",
         " :",
         &suggestions,
         "no matching command",

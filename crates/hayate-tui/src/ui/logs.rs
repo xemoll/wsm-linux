@@ -1,6 +1,6 @@
 //! Logs tab: tail of serial, QEMU, runner or events files.
 
-use crate::app::{App, LOG_PAGE};
+use crate::app::App;
 use crate::model::LogKind;
 use crate::theme;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -30,10 +30,10 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
     }
     tabs.push(Span::styled(
         format!(
-            "  {} lines · scroll {}{}",
+            "  {} lines · {}%{}",
             app.log_lines.len(),
             app.log_scroll.percent(),
-            if app.log_scroll.at_bottom() && !app.log_lines.is_empty() {
+            if !app.paused && app.log_scroll.at_bottom() && !app.log_lines.is_empty() {
                 " (live tail)"
             } else {
                 ""
@@ -51,7 +51,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         chunks[0],
     );
 
-    let lines: Vec<Line<'static>> = if let Some(err) = &app.log_error {
+    let lines: Vec<Line<'_>> = if let Some(err) = &app.log_error {
         vec![Line::from(Span::styled(
             format!(" cannot read log: {err}"),
             Style::default().fg(theme::BAD),
@@ -68,13 +68,11 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         };
         vec![Line::from(Span::styled(hint, theme::dim()))]
     } else {
-        let max_offset = app.log_lines.len().saturating_sub(LOG_PAGE);
-        let offset = app.log_scroll.offset().min(max_offset);
         app.log_lines
             .iter()
             .enumerate()
-            .skip(offset)
-            .take(LOG_PAGE)
+            .skip(app.log_scroll.offset())
+            .take(app.log_scroll.page())
             .map(|(i, line)| format_log_line(i + 1, line))
             .collect()
     };
@@ -107,7 +105,7 @@ pub fn log_line_color(line: &str) -> Option<Color> {
 }
 
 /// Format one numbered log line.
-pub fn format_log_line(number: usize, text: &str) -> Line<'static> {
+pub fn format_log_line(number: usize, text: &str) -> Line<'_> {
     let style = match log_line_color(text) {
         Some(c) => Style::default().fg(c),
         None => Style::default(),
@@ -119,7 +117,7 @@ pub fn format_log_line(number: usize, text: &str) -> Line<'static> {
                 .fg(theme::MUTED)
                 .add_modifier(Modifier::DIM),
         ),
-        Span::styled(text.to_string(), style),
+        Span::styled(text, style),
     ])
 }
 

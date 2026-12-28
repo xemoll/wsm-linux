@@ -104,7 +104,7 @@ hatch except while editing text where it is ignored like other control keys.
 | `k` / `Up` | select previous VM (wraps) |
 | `g` / `Home` | first VM |
 | `G` / `End` | last VM |
-| `PageDown` / `PageUp` | move ten VM rows |
+| `PageDown` / `PageUp` | move one visible page of VMs |
 | `Enter` or `s` | start selected VM |
 | `l` | open serial log for selected VM |
 | `r` | refresh now |
@@ -209,7 +209,7 @@ dim.
 | key | action |
 |-----|--------|
 | `j` / `k` / arrows | scroll one line |
-| `PageUp` / `PageDown` | scroll fifteen lines |
+| `PageUp` / `PageDown` | scroll one visible page |
 | `g` / `Home` | top |
 | `G` / `End` | bottom |
 | `a` | toggle scope: selected VM ↔ all VMs |
@@ -245,33 +245,31 @@ to the bottom re-enables live tail automatically.
 
 ## 8. Share tab
 
-Lists regular files in the shared export directory sorted by modified time,
-with human-readable size and age (`3m ago`, `2h ago`, `4d ago`). `j`/`k`,
-arrows, `g`/`G`, Home/End move the selection. Missing directory is shown as
-empty rather than an error.
+Share lists regular files by name, with their size and age. Use the arrows,
+`j`/`k`, Home/End or PageUp/PageDown to move. The selection follows the file
+name when the list changes. A missing directory appears empty. While the
+folder is unchanged, the dashboard reuses its listing for up to 30 seconds.
 
 ## 9. Help tab
 
-Displays the key reference from `hayate_input::shortcuts::TUI_KEYS` plus
-tab summaries and shortcut categories. `j`/`k`, arrows, PageUp/PageDown and
-Home/End scroll. `?` or `Esc` returns to the tab you came from.
+The built-in key reference scrolls with `j`/`k`, arrows, PageUp/PageDown and
+Home/End. Press `?` or `Esc` to return to the previous tab.
 
 ## 10. Search and filtering
 
-`/` opens the search prompt prefilled with the current query. Enter applies
-it; Esc clears search and closes the prompt in one go. Search matches VM
-names, status, profile and (on the Events tab) event details.
+VMs, Events and Share keep independent queries. Press `/` to edit a query,
+Enter to apply it, or Esc to cancel the edit. Outside the prompt, Esc clears
+the active search. VM search matches names, status, profile and SSH port;
+Events matches VM, event name and detail text; Share matches filenames.
 
-The VMs tab shows `visible/total` in its title. Filters:
+The VMs tab shows `visible/total`. Status filters include:
 
 - `all` — every VM.
-- `running` — status `running`.
-- `stopped` — `stopped`, `stale`, or `crashed` without a live process.
-- `problems` — `crashed`, `stale`, or a running VM whose QEMU process is
-  dead.
+- `running` — `running`, `starting` or `paused`.
+- `stopped` — `stopped` or `unknown`.
+- `problems` — `crashed` or `stale`.
 
-Sort modes: name (case-insensitive), status (problems first, then starting,
-running, stopped), and memory (largest first, ties by name).
+Sort by name, status (running and paused first), or memory (largest first).
 
 ## 11. Input line editing
 
@@ -322,17 +320,17 @@ stray keystroke cannot accidentally kill a guest.
 
 ## 14. Refresh model
 
-- The event loop polls crossterm every 200 ms and only reacts to key press
-  events; key releases and repeats (other than normal OS repeat presses) are
-  ignored. Idle polls do not redraw the screen. Input, resizing, new data
-  and expiring messages trigger a redraw.
+- Input wakes the event loop immediately. The wait is at most 200 ms at rest
+  and 1–25 ms while collecting background scans and actions. Consecutive
+  navigation keys can share one redraw within an 8 ms window. Page sizes
+  follow the terminal dimensions.
 - Auto-refresh runs at most once per second (`AUTO_REFRESH_SECS`).
-- Host-level probes (latency, memopt, transfer folder count) run every five
-  seconds (`HOST_REFRESH_SECS`) in the background, one batch at a time.
-  The first frame and keyboard input do not wait for the engine.
-- Launch, clone, application requests, VNC and QMP controls run outside the
-  input loop. The busy indicator identifies the current background action.
-- Manual `r` refreshes VM and tab data immediately; host probes remain rate-limited.
+- One background worker checks host latency and memory in sequence every
+  five seconds. The file count is reused while its directory watch is valid.
+- Launch, clone, delete, application requests, VNC and QMP controls run
+  outside the input loop. The busy indicator identifies the current action.
+- Manual `r` requests a fresh scan even when automatic refresh is paused.
+  Host probes remain rate-limited.
 - `Space` pauses auto-refresh without closing the UI; the header shows a
   `paused` badge.
 - Tests use `App::without_host_probes`, which skips latency/memopt probes and

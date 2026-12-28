@@ -20,9 +20,12 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
-    let items: Vec<ListItem> = if app.vms.is_empty() {
+    let (offset, rows) = super::list_window(app.selected, app.visible.len(), area);
+    let items: Vec<ListItem> = if app.loading_vms() {
+        vec![ListItem::new("Loading VMs…")]
+    } else if app.vms.is_empty() {
         vec![ListItem::new(
-            "no VMs yet — create one:\n  hayate disk create macos --size 64G\n  hayate up macos --install",
+            "no VMs yet\n\nCheck your host:\n  wsm-linux doctor\nAvailable commands:\n  wsm-linux --help",
         )]
     } else if app.visible.is_empty() {
         vec![ListItem::new(
@@ -31,6 +34,8 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         app.visible
             .iter()
+            .skip(offset)
+            .take(rows)
             .filter_map(|idx| app.vms.get(*idx))
             .map(|v| {
                 let (color, sym) = status_style(&v.status);
@@ -54,7 +59,7 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
         .highlight_symbol("> ");
     let mut state = ListState::default();
     if !app.vms.is_empty() && !app.visible.is_empty() {
-        state.select(Some(app.selected));
+        state.select(Some(app.selected - offset));
     }
     frame.render_stateful_widget(list, area, &mut state);
 }
@@ -183,7 +188,7 @@ pub fn detail_lines(app: &App) -> Vec<Line<'static>> {
     if !v.plan_ready {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "no plan.json — run `hayate up <name>` once",
+            "no plan.json — run `wsm-linux up <name>` once",
             Style::default().fg(theme::WARN),
         )));
     }

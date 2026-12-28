@@ -165,6 +165,77 @@ fn minimum_and_tiny_terminal_sizes_render_safely() {
 }
 
 #[test]
+fn logs_follow_the_viewport_and_search_while_paused() {
+    let tmp = TempDir::new("log-size");
+    for name in ["alpha", "beta"] {
+        write_plan(&tmp.path, name);
+        let text: String = (0..100)
+            .map(|row| format!("{name}-line-{row:02}\n"))
+            .collect();
+        fs::write(tmp.path.join("vms").join(name).join("serial.log"), text).unwrap();
+    }
+    let mut app = App::without_host_probes(Paths::rooted(&tmp.path));
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('4'));
+    for (width, height) in [(80, 24), (60, 16), (108, 39)] {
+        ui::resize(&mut app, width, height);
+        let screen = render(&app, width, height);
+        assert!(screen.contains("alpha-line-99"));
+        assert!(screen.contains(&format!("alpha-line-{}", 110 - height)));
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.log_scroll.offset(), usize::from(height - 10));
+        press(&mut app, KeyCode::End);
+    }
+    press(&mut app, KeyCode::Home);
+    for key in "/beta".chars() {
+        press(&mut app, KeyCode::Char(key));
+    }
+    press(&mut app, KeyCode::Enter);
+    let screen = render(&app, 108, 39);
+    assert!(screen.contains("beta-line-99"));
+    assert!(!screen.contains("alpha-line"));
+    press(&mut app, KeyCode::Char('?'));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.search, "beta");
+    press(&mut app, KeyCode::Char('/'));
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.log_path.is_empty());
+    assert!(render(&app, 108, 39).contains("no VM selected"));
+}
+
+#[test]
+fn wrapped_help_and_filtered_events_reach_the_last_visible_row() {
+    let tmp = TempDir::new("help-event-size");
+    write_plan(&tmp.path, "alpha");
+    let text: String = (0..100).map(|row| format!("sample{row:02}\n")).collect();
+    fs::write(tmp.path.join("vms/alpha/events.jsonl"), text).unwrap();
+    let mut app = App::without_host_probes(Paths::rooted(&tmp.path));
+    for (width, height) in [(60, 16), (80, 24), (128, 44)] {
+        ui::resize(&mut app, width, height);
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::End);
+        assert!(render(&app, width, height).contains("scroll up."));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('3'));
+        let screen = render(&app, width, height);
+        assert!(screen.contains("sample99"));
+        assert!(screen.contains(&format!("sample{}", 107 - height)));
+    }
+    ui::resize(&mut app, 60, 16);
+    for key in "/sample9".chars() {
+        press(&mut app, KeyCode::Char(key));
+    }
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.event_scroll.len(), 10);
+    assert_eq!(app.event_scroll.offset(), 1);
+    assert!(render(&app, 60, 16).contains("sample99"));
+    press(&mut app, KeyCode::Up);
+    assert!(render(&app, 60, 16).contains("sample90"));
+}
+
+#[test]
 fn confirm_overlay_renders_for_delete() {
     let tmp = TempDir::new("confirm");
     write_plan(&tmp.path, "alpha");

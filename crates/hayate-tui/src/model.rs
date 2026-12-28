@@ -58,7 +58,7 @@ impl Tab {
             Tab::Monitor => "host and VM resource history",
             Tab::Events => "engine event stream",
             Tab::Logs => "serial, QEMU, runner and event logs",
-            Tab::Share => "shared transfer folder and endpoints",
+            Tab::Share => "files in the host transfer folder",
             Tab::Help => "keyboard reference",
         }
     }
@@ -553,6 +553,13 @@ fn status_rank(status: &str) -> u8 {
     }
 }
 
+pub(crate) fn compare_names(left: &str, right: &str) -> std::cmp::Ordering {
+    left.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
+        .then_with(|| left.cmp(right))
+}
+
 /// Compute the visible VM indices in display order.
 ///
 /// Filtering is applied before sorting, so the selected row always maps to a
@@ -570,21 +577,13 @@ pub fn visible_indices(
         .map(|(i, _)| i)
         .collect();
     match sort {
-        SortMode::Name => indices.sort_by(|a, b| {
-            vms[*a]
-                .name
-                .to_ascii_lowercase()
-                .cmp(&vms[*b].name.to_ascii_lowercase())
-        }),
+        SortMode::Name => {
+            indices.sort_unstable_by(|a, b| compare_names(&vms[*a].name, &vms[*b].name))
+        }
         SortMode::Status => indices.sort_by(|a, b| {
             status_rank(&vms[*a].status)
                 .cmp(&status_rank(&vms[*b].status))
-                .then_with(|| {
-                    vms[*a]
-                        .name
-                        .to_ascii_lowercase()
-                        .cmp(&vms[*b].name.to_ascii_lowercase())
-                })
+                .then_with(|| compare_names(&vms[*a].name, &vms[*b].name))
         }),
         SortMode::Memory => indices.sort_by(|a, b| {
             vms[*b]
