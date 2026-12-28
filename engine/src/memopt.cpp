@@ -53,9 +53,9 @@ void probe_meminfo(MemOptReport& r) {
         else if (key == "Cached") r.mem_cached_kib = val;
         else if (key == "SwapTotal") r.swap_total_kib = val;
         else if (key == "SwapFree") r.swap_free_kib = val;
-        else if (key == "HugePages_Total") r.hugepages_2m_total = val;
-        else if (key == "HugePages_Free") r.hugepages_2m_free = val;
     }
+    r.hugepages_2m_total = read_u64_file("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages");
+    r.hugepages_2m_free = read_u64_file("/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages");
     r.hugepages_1g_total = read_u64_file("/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages");
     r.hugepages_1g_free = read_u64_file("/sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages");
 }
@@ -142,17 +142,13 @@ void build_recommendations(MemOptReport& r) {
         r.recommendations.push_back(
             "neither zram nor zswap is active; enabling zram (zstd) compresses cold guest pages in RAM");
     }
-    if (r.hugepages_2m_total == 0 && r.mem_total_kib >= (16ULL << 20)) {
-        r.recommendations.push_back(
-            "no 2 MiB hugepages allocated; for maximum performance run 'sudo hayate tune --apply --hugepages 8192'");
-    }
     if (r.thp.enabled == "always") {
         r.recommendations.push_back(
             "THP is 'always'; 'madvise' reduces latency spikes for QEMU VMs while still optimizing large anonymous maps");
     }
     if (r.process.found && r.process.vm_swap_kib > 65536) {
         r.recommendations.push_back(
-            "target process has >64 MiB swapped out; lower guest memory or allocate hugepages to eliminate swap jitter");
+            "target process has >64 MiB swapped out; close unused applications or lower guest memory for the next boot");
     }
 }
 

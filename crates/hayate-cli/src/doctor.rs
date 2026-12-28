@@ -74,7 +74,7 @@ fn tool_present(probe: &Value, name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn vm_available_bytes(path: &Path) -> io::Result<u64> {
+fn vm_available_bytes(path: &Path) -> io::Result<(&Path, u64)> {
     for dir in path.ancestors() {
         let directory = match std::fs::File::options()
             .read(true)
@@ -85,12 +85,16 @@ fn vm_available_bytes(path: &Path) -> io::Result<u64> {
             Err(err) if err.kind() == io::ErrorKind::NotFound && !dir.is_symlink() => continue,
             Err(err) => return Err(err),
         };
+        let fd = directory.as_raw_fd();
+        if unsafe { libc::faccessat(fd, c".".as_ptr(), libc::W_OK | libc::X_OK, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         let mut stats = std::mem::MaybeUninit::uninit();
-        if unsafe { libc::fstatvfs(directory.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        if unsafe { libc::fstatvfs(fd, stats.as_mut_ptr()) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let stats = unsafe { stats.assume_init() };
-        return Ok(stats.f_bavail.saturating_mul(stats.f_frsize));
+        return Ok((dir, stats.f_bavail.saturating_mul(stats.f_frsize)));
     }
     Err(io::ErrorKind::NotFound.into())
 }
@@ -446,94 +450,52 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         .pointer("/memory/total_mib")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let mem_status = if mem_avail < 4096 {
-        "fail"
-    } else if mem_avail < 8192 {
-        "warn"
+    let reserve = probe["memory"]["reserve_mib"].as_i64().unwrap_or(2048);
+    let auto_avail = probe["memory"]["auto_available_mib"]
+        .as_i64()
+        .unwrap_or(mem_avail);
+    let hp_available = probe["hugepages"]["available_mib"].as_i64().unwrap_or(0);
+    let usable = if auto_avail >= 2048 && hp_available >= 2048 {
+        hp_available
     } else {
-        "ok"
+        (auto_avail - reserve).max(0)
     };
     push(
         &mut checks,
         "memory",
         "Available memory",
-        mem_status,
-        format!("{mem_avail} MiB available of {mem_total} MiB"),
-        if mem_status == "ok" {
-            None
-        } else {
-            Some("close memory-hungry applications; a default 8 GiB guest needs ~10 GiB free (wsm-linux auto-clamps to available memory)")
-        },
+        if usable < 1024 { "fail" } else if usable < 4096 { "warn" } else { "ok" },
+        format!("{mem_avail} of {mem_total} MiB available; auto can use {} MiB of regular RAM after limits and a {reserve} MiB reserve", (auto_avail - reserve).max(0) / 256 * 256),
+        (usable < 4096).then_some("close heavy apps and check the actual guest size with wsm-linux plan NAME"),
     );
-    let hp_total = probe
-        .pointer("/hugepages/total")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let hp_free = probe
-        .pointer("/hugepages/free")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let hp_size = probe
-        .pointer("/hugepages/size_kib")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let hp_free_mib = if hp_size > 0 {
-        hp_free * hp_size / 1024
-    } else {
-        0
-    };
-    if hp_size == 2048 && hp_free_mib >= 4096 {
-        let hp_writable = unsafe {
-            let path = std::ffi::CString::new("/dev/hugepages").unwrap();
-            libc::access(path.as_ptr(), libc::R_OK | libc::W_OK | libc::X_OK) == 0
-        };
-        if hp_writable {
-            push(
-                &mut checks,
-                "hugepages",
-                "Hugepages pool",
-                "ok",
-                format!("{hp_free} free 2 MiB pages ({hp_free_mib} MiB) — /dev/hugepages writable, guest RAM can use hugepages"),
-                None,
-            );
-        } else {
-            push(
-                &mut checks,
-                "hugepages",
-                "Hugepages pool",
-                "warn",
-                format!("{hp_free} free 2 MiB pages ({hp_free_mib} MiB) allocated, but /dev/hugepages is NOT writable by this user (QEMU falls back to anonymous RAM and wastes the pool)"),
-                Some("sudo chown root:kvm /dev/hugepages && sudo chmod 1775 /dev/hugepages"),
-            );
-        }
-    } else {
-        push(
-            &mut checks,
-            "hugepages",
-            "Hugepages pool",
-            "warn",
-            format!(
-                "{} total / {} free 2 MiB pages — guest RAM falls back to anonymous memory",
-                hp_total, hp_free
-            ),
-            Some("sudo wsm-linux tune --apply --hugepages 8192 (allocates an 8 GiB pool; later, `wsm-linux plan` will switch to memory-backend-file automatically)"),
-        );
-    }
+    push(
+        &mut checks,
+        "hugepages",
+        "Hugepages pool",
+        if hp_available >= 2048 { "ok" } else { "info" },
+        format!("{hp_available} MiB available in writable, unreserved 2 MiB pages; regular RAM is supported"),
+        None,
+    );
 
     // --- Disk space ---
     let storage = paths::vms_dir();
     let (status, detail, fix) = match vm_available_bytes(&storage) {
-        Ok(bytes) => {
+        Ok((dir, bytes)) => {
+            let device = engine::storage(dir).unwrap_or_default();
+            let kind = device["kind"].as_str().unwrap_or("unknown");
             let gib = bytes / (1024 * 1024 * 1024);
-            let status = match gib {
-                0..=31 => "fail",
-                32..=63 => "warn",
-                _ => "ok",
+            let (status, fix) = match gib {
+                _ if device["read_only"] == true => ("fail", Some("choose a writable --data-dir")),
+                0..=31 => ("fail", Some("free space or choose a larger --data-dir")),
+                _ if kind == "tmpfs" => ("warn", Some("use persistent storage; tmpfs consumes RAM and is temporary")),
+                32..=63 => ("warn", Some("allow space for recovery media and snapshots")),
+                _ if kind == "hdd" => ("info", Some("for a new VM, choose --data-dir on an SSD; changing the guest bus does not move the image")),
+                _ => ("ok", None),
             };
             (
                 status,
-                format!("{gib} GiB available for {}", storage.display()),
-                (gib < 64).then_some("free disk space: macOS disk image + recovery DMG + snapshots need roughly 50 GiB"),
+                format!("{gib} GiB available for {} ({kind})", storage.display()),
+                fix,
             )
         }
         Err(err) => (
@@ -552,39 +514,28 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     );
 
     // --- GPU and audio ---
-    let nvidia = probe
-        .pointer("/gpu/nvidia")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let drm = probe
-        .pointer("/gpu/drm_card")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if nvidia {
-        push(
-            &mut checks,
-            "gpu",
-            "Host GPU acceleration",
-            "warn",
-            "NVIDIA GPU detected; macOS has no modern NVIDIA driver, so the VM uses vmware-svga + VNC (software rendering). The host GPU stays available to Linux.",
-            None,
-        );
-    } else {
-        push(
-            &mut checks,
-            "gpu",
-            "Host GPU acceleration",
-            "info",
-            if drm.is_empty() {
-                "no discrete GPU detected (VM uses vmware-svga + VNC)".to_string()
-            } else {
-                format!(
-                    "DRM card {drm}; VM uses vmware-svga + VNC (GPU passthrough is not part of v1)"
-                )
-            },
-            None,
-        );
+    let mut vendors = probe["gpu"]["vendors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    if probe["gpu"]["nvidia"] == true && !vendors.contains(&"NVIDIA") {
+        vendors.push("NVIDIA");
     }
+    let gpu = if vendors.is_empty() {
+        "No DRM GPU identified".to_string()
+    } else {
+        format!("Linux GPU: {}", vendors.join(" + "))
+    };
+    push(
+        &mut checks,
+        "gpu",
+        "Virtual display",
+        "info",
+        format!("{gpu}. The virtual display uses software rendering, not GPU passthrough."),
+        None,
+    );
     let audio = probe
         .pointer("/audio/present")
         .and_then(Value::as_bool)
@@ -705,8 +656,16 @@ mod tests {
     #[test]
     fn disk_space_uses_existing_parent_but_rejects_files() {
         let dir = std::env::temp_dir().join(format!("wsm-storage-{}", std::process::id()));
-        assert!(vm_available_bytes(&dir.join("vms")).is_ok());
+        let vms = dir.join("vms");
+        assert!(vm_available_bytes(&vms).is_ok());
         assert!(!dir.exists());
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o555).create(&dir).unwrap();
+            let result = vm_available_bytes(&vms);
+            std::fs::remove_dir(&dir).unwrap();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
         let file = std::env::current_exe().unwrap();
         assert!(vm_available_bytes(&file).is_err());
         assert!(vm_available_bytes(&file.join("vms")).is_err());

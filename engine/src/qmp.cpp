@@ -41,8 +41,13 @@ bool QmpClient::send_all(const std::string& data, std::string& err) {
     return true;
 }
 
-bool QmpClient::read_line(std::string& line, std::string& err, bool allow_eof) {
+bool QmpClient::read_line(std::string& line, std::string& err, std::chrono::steady_clock::time_point deadline) {
     for (;;) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0) {
+            err = "qmp read timeout";
+            return false;
+        }
         auto nl = buf_.find('\n');
         if (nl != std::string::npos) {
             line = buf_.substr(0, nl);
@@ -51,7 +56,7 @@ bool QmpClient::read_line(std::string& line, std::string& err, bool allow_eof) {
             return true;
         }
         struct pollfd pfd { fd_, POLLIN, 0 };
-        int pr = ::poll(&pfd, 1, timeout_ms_);
+        int pr = ::poll(&pfd, 1, static_cast<int>(remaining.count()));
         if (pr == 0) {
             err = "qmp read timeout";
             return false;
@@ -64,10 +69,6 @@ bool QmpClient::read_line(std::string& line, std::string& err, bool allow_eof) {
         char tmp[4096];
         ssize_t n = ::read(fd_, tmp, sizeof tmp);
         if (n == 0) {
-            if (allow_eof && buf_.empty()) {
-                err = "eof";
-                return false;
-            }
             err = "qmp connection closed";
             return false;
         }
@@ -133,13 +134,13 @@ bool QmpClient::connect(const std::string& path, int timeout_ms, std::string& er
 
     // Greeting
     std::string line;
-    if (!read_line(line, err)) {
+    if (!read_line(line, err, std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_))) {
         close();
         return false;
     }
     try {
         JsonValue g = json_parse(line);
-        if (!g.find("QMP")) {
+        if (!g.find("QMP") || !g.at("QMP").is_object()) {
             err = "unexpected QMP greeting: " + line;
             close();
             return false;
@@ -160,7 +161,7 @@ bool QmpClient::command(const std::string& json, std::string& response, std::str
     if (!send_all(payload, err)) return false;
     for (;;) {
         std::string line;
-        if (!read_line(line, err)) return false;
+        if (!read_line(line, err, t0 + std::chrono::milliseconds(timeout_ms_))) return false;
         try {
             JsonValue v = json_parse(line);
             if (v.is_object() && v.find("event") && !v.find("return") && !v.find("error")) continue; // async event
@@ -172,6 +173,10 @@ bool QmpClient::command(const std::string& json, std::string& response, std::str
                 }
                 err = "QMP error: " + desc;
                 response = line;
+                return false;
+            }
+            if (!v.find("return")) {
+                err = "QMP response has no return value";
                 return false;
             }
             response = line;
@@ -196,8 +201,8 @@ bool QmpClient::query_status(std::string& out_json, std::string& err) {
     try {
         JsonValue v = json_parse(resp);
         const JsonValue* ret = v.find("return");
-        if (!ret) {
-            err = "QMP response has no return value";
+        if (!ret || !ret->find("status") || ret->at("status").as_string("").empty()) {
+            err = "QMP response has no run state";
             return false;
         }
         out_json = ret->dump();
@@ -342,7 +347,7 @@ bool QmpClient::quit(std::string& err) {
     if (!send_all(payload, err)) return false;
     std::string line;
     std::string rerr;
-    if (read_line(line, rerr)) {
+    if (read_line(line, rerr, std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_))) {
         try {
             JsonValue v = json_parse(line);
             if (v.find("error")) {

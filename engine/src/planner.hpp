@@ -66,8 +66,10 @@ struct Plan {
     int ssh_port = 2222;
     int guest_ssh_port = 22;
     bool hugepages = false;
+    bool memory_auto = false;
     bool audio = false;
     bool io_uring = false;
+    Storage storage;
 
     std::vector<std::string> argv;
     std::vector<std::string> warnings;
@@ -81,9 +83,12 @@ struct Plan {
     int host_threads_per_core = 1;
     uint64_t host_mem_total_mib = 0;
     uint64_t host_mem_available_mib = 0;
+    uint64_t host_reserve_mib = 0;
+    int cpu_quota = 0;
 };
 
 Plan build_plan(const Host& h, const PlanSpec& s);
+Plan build_plan(const Host& h, const PlanSpec& s, const Storage& storage, bool uring_available);
 std::string plan_to_json(const Plan& p);
 PlanSpec spec_from_args(const Args& a);
 

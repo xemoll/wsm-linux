@@ -587,6 +587,7 @@ dependencies = [
  "base64",
  "futures-util",
  "httpdate",
+ "libc",
  "percent-encoding",
  "rand",
  "sha2",

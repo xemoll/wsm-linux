@@ -50,7 +50,7 @@ done
 
 step() { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
-jqpy() { python3 -c "import json,os,sys; d=json.load(sys.stdin); $1"; }
+jqpy() { python3 -c "import json,os,sys; d=json.load(sys.stdin); $1" "${@:2}"; }
 
 mkdir -p "$E/data/assets/opencore" "$E/data/assets/ovmf" "$E/data/assets/recovery" "$E/data/vms/demo" "$E/run"
 
@@ -63,7 +63,7 @@ head -c 1048576 /dev/zero > "$E/data/vms/demo/disk.qcow2"
 cat > "$E/fake-qemu" <<'PY'
 #!/usr/bin/env python3
 """Fake qemu-system-x86_64: records argv, names threads like KVM vCPUs, sleeps until SIGTERM."""
-import ctypes, os, signal, sys, threading, time
+import ctypes, json, os, signal, socket, sys, threading, time
 
 log = os.environ.get("FAKE_QEMU_ARGS_LOG", "/tmp/hayate-e2e-argv.log")
 with open(log, "a") as f:
@@ -86,6 +86,23 @@ threads = [threading.Thread(target=vcpu, args=(i,), daemon=True) for i in range(
 for t in threads:
     t.start()
 print("fake-qemu-started", flush=True)
+path = sys.argv[sys.argv.index("-qmp") + 1].split(",")[0].removeprefix("unix:")
+with socket.socket(socket.AF_UNIX) as server:
+    server.bind(path)
+    server.listen(1)
+    server.settimeout(3)
+    with server.accept()[0] as client:
+        if os.getenv("FAKE_QMP_SILENT"):
+            time.sleep(0.45)
+            sys.exit(1)
+        client.settimeout(3)
+        with client.makefile("rb") as requests:
+            client.sendall(b'{"QMP":{"version":{},"capabilities":[]}}\r\n')
+            assert json.loads(requests.readline())["execute"] == "qmp_capabilities"
+            client.sendall(b'{"return":{}}\r\n')
+            assert json.loads(requests.readline())["execute"] == "query-status"
+            client.sendall(b'{"return":{"status":"running","running":true}}\r\n')
+os.unlink(path)
 while not stop:
     time.sleep(0.05)
 print("fake-qemu-stopped", flush=True)
@@ -97,12 +114,58 @@ cat > "$E/config.toml" <<TOML
 profile = "kaze"
 cpus = 2
 memory_mib = 2048
+hugepages = 0
 qemu_bin = "$E/fake-qemu"
 ssh_port = 2222
 vnc = ""
 [ssh]
 port = 3022
 TOML
+
+step "dashboard avoids QEMU and returns one coherent memory sample"
+mkdir -p "$E/tools"
+printf '#!/bin/sh\ntouch "$HOME/probed-qemu"\nexit 1\n' > "$E/tools/qemu-system-x86_64"
+chmod +x "$E/tools/qemu-system-x86_64"
+PATH="$E/tools:$PATH" "$ENGINE" latency --dashboard | jqpy '
+assert 0 <= d["jitter_score"] <= 100
+assert 0 <= d["memory"]["available_kib"] <= d["memory"]["total_kib"]
+assert type(d["ksm"]["running"]) is bool
+assert d["hugepages"]["2m_free"] <= d["hugepages"]["2m_total"]'
+[[ ! -e "$HOME/probed-qemu" ]] || fail "dashboard started QEMU"
+PATH="$E/tools:$PATH" "$ENGINE" latency | jqpy 'assert d["io_uring_ready"] is False'
+[[ -f "$HOME/probed-qemu" ]] || fail "latency did not verify QEMU support"
+
+step "preset preview matches apply and preserves local settings"
+cat > "$E/tune.toml" <<'TOML'
+disk_bus = "nvme"
+aio = "threads"
+extra_args = ["-S"]
+[ssh]
+user = "tester"
+port = 3022
+[share]
+read_only = true
+transfer_port = 9091
+TOML
+cp "$E/tune.toml" "$E/before.toml"
+"$HAYATE" --config "$E/tune.toml" preset show minimal-ram --json > "$E/preview.json"
+cmp "$E/tune.toml" "$E/before.toml"
+"$HAYATE" --config "$E/tune.toml" preset apply minimal-ram --json | jqpy '
+cfg = d["config"]
+assert cfg == json.load(open(sys.argv[1]))["config"]
+assert cfg["disk_bus"] == "nvme" and cfg["aio"] == "threads" and cfg["extra_args"] == ["-S"]
+assert cfg["ssh"]["user"] == "tester" and cfg["ssh"]["port"] == 3022
+assert cfg["share"]["read_only"] and cfg["share"]["transfer_port"] == 9091
+assert cfg["memory_mib"] == 4096 and cfg["hugepages"] == cfg["audio"] == 0' "$E/preview.json"
+cmp "$E/before.toml" "$E/tune.toml.bak"
+cp "$E/tune.toml" "$E/blocked.toml"
+mkdir "$E/blocked.toml.bak"
+if "$HAYATE" --config "$E/blocked.toml" optimize --apply > "$E/failure.log" 2>&1; then fail "ignored backup failure"; fi
+grep -q 'cannot back up' "$E/failure.log" || fail "wrong backup diagnostic"
+cmp "$E/tune.toml" "$E/blocked.toml"
+printf 'broken = [' > "$E/broken.toml"
+if "$HAYATE" --config "$E/broken.toml" preset apply dev-balanced > "$E/failure.log" 2>&1; then fail "overwrote bad config"; fi
+[[ $(cat "$E/broken.toml") == 'broken = [' ]] || fail "changed bad config"
 
 step "doctor distinguishes host and boot requirements"
 "$HAYATE" doctor --json > "$E/doctor.json" || [[ $? == 1 ]]
@@ -127,16 +190,55 @@ OTHER_PID=""
 step "failed disk replacement keeps the original"
 VM="$HAYATE_DATA_DIR/vms/demo"
 cp "$VM/disk.qcow2" "$E/original"
-printf '#!/bin/sh\necho interrupted >&2\nexit 1\n' > "$E/bad-img"
+printf '#!/bin/sh\necho "interrupted priority=$(nice)" >&2\nexit 1\n' > "$E/bad-img"
 chmod +x "$E/bad-img"
 if HAYATE_QEMU_IMG="$E/bad-img" "$HAYATE" disk create demo --force > "$E/failure.log" 2>&1; then fail "failed disk creation reported success"; fi
-grep -q interrupted "$E/failure.log" || fail "did not reach disk creation"
+grep -Fq "interrupted priority=$(nice)" "$E/failure.log" || fail "wrong disk creation priority"
+if HAYATE_QEMU_IMG="$E/bad-img" "$HAYATE" disk compact demo > "$E/failure.log" 2>&1; then fail "failed compaction reported success"; fi
+grep -Fq "interrupted priority=$(nice -n 5 nice)" "$E/failure.log" || fail "wrong compaction priority"
 cmp "$E/original" "$VM/disk.qcow2"
+
+step "compaction rejects a readable but different image"
+cat > "$E/wrong-img" <<'SH'
+#!/bin/sh
+case "$1" in
+  info)
+    size=1048576
+    if [ "$2" = -f ]; then size=${COMPACT_SIZE:-1048576}; fi
+    printf '{"format":"qcow2","virtual-size":%s}\n' "$size" ;;
+  convert)
+    for output do :; done
+    if [ -n "${COMPACT_COPY:-}" ]; then cat "$COMPACT_COPY" > "$output"; else printf 'wrong' > "$output"; fi ;;
+  check) exit 0 ;;
+  compare) cmp "$6" "$7" ;;
+  *) exit 2 ;;
+esac
+SH
+chmod +x "$E/wrong-img"
+if HAYATE_QEMU_IMG="$E/wrong-img" "$HAYATE" disk compact demo > "$E/failure.log" 2>&1; then fail "published a different disk"; fi
+grep -q 'compare' "$E/failure.log" || fail "missing content comparison diagnostic"
+cmp "$E/original" "$VM/disk.qcow2"
+if COMPACT_SIZE=2097152 HAYATE_QEMU_IMG="$E/wrong-img" "$HAYATE" disk compact demo > "$E/failure.log" 2>&1; then fail "published a resized disk"; fi
+grep -q 'virtual size' "$E/failure.log" || fail "missing size comparison diagnostic"
+cmp "$E/original" "$VM/disk.qcow2"
+
+step "compaction keeps a sparse disk when the copy saves no space"
+thin="$E/thin/vms/demo/disk.qcow2"
+mkdir -p "$(dirname "$thin")"
+truncate -s 1M "$thin"
+inode=$(stat -c %i "$thin")
+COMPACT_COPY="$thin" HAYATE_QEMU_IMG="$E/wrong-img" "$HAYATE" --data-dir "$E/thin" disk compact demo --json | jqpy '
+assert not d["compacted"] and d["saved_bytes"] == 0 and d["before_bytes"] == d["after_bytes"]'
+[[ $(stat -c %i "$thin") == "$inode" ]] || fail "replaced the original sparse disk"
+if compgen -G "$thin.*.tmp" >/dev/null; then fail "left a temporary disk behind"; fi
 
 WSM_OSK=$(printf '%064d' 0)
 export WSM_OSK
 
 step "plan"
+for invalid in '--cpus 129' '--memory 255' '--memory 4294967552'; do
+  if "$HAYATE" plan demo $invalid > "$E/failure.log" 2>&1; then fail "accepted $invalid"; fi
+done
 PLAN=$("$HAYATE" plan demo --json)
 echo "$PLAN" | jqpy '
 a = d.get("argv") or []
@@ -145,8 +247,11 @@ assert d["profile"] == "kaze"
 assert d["guest_ssh_port"] == 3022
 assert "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:3022" in a
 available = min(d["host"]["memory_available_mib"], d["host"]["memory_total_mib"])
-expected = min(2048, (available - 2048) // 256 * 256)
-assert d["vcpus"] == min(2, d["host"]["cores"]) >= 1, d["host"]
+expected = min(2048, (available - d["host"]["memory_reserve_mib"]) // 256 * 256)
+assert d["vcpus"] == min(2, d["host"]["cores"], d["host"]["quota_cpus"] or 2) >= 1, d["host"]
+assert not d["memory_backend"]["hugepages"]
+assert d["memory_auto"] is False
+assert d["storage"]["total_bytes"] > 0 and d["aio"] == "threads"
 assert len(d["affinity"]["vcpu"]) == d["vcpus"]
 assert all(group and set(group) <= os.sched_getaffinity(0) for group in d["affinity"]["vcpu"])
 assert d["memory_mib"] == expected >= 1024, (d["memory_mib"], available)
@@ -227,6 +332,12 @@ truncate -s 4M "$E/clipboard"
 if "$HAYATE" clipboard demo set < "$E/clipboard" 2> "$E/failure.log"; then fail "accepted failed copy"; fi
 grep -q 'Remote Login refused' "$E/failure.log" || fail "lost SSH failure on closed input pipe"
 
+step "list only completed transfers"
+mkdir -p "$E/incoming"
+printf 'done' > "$E/incoming/final.zip"
+printf 'partial' > "$E/incoming/.wsm.part-0123456789abcdef0123456789abcdef"
+"$HAYATE" transfer list --dir "$E/incoming" --json | jqpy 'assert d["files"] == [{"name": "final.zip", "size": 4}]'
+
 step "stream an installer to the guest without overwriting"
 cat > "$E/open" <<'SH'
 #!/bin/sh
@@ -266,7 +377,12 @@ grep -q -- "-qmp" "$E/argv.log" || fail "QMP args not passed to QEMU"
 head -c 200 "$E/argv.log"; echo
 
 step "bench"
-"$HAYATE" bench --iterations 5 | head -12
+"$HAYATE" bench --iterations 5 --json | jqpy '
+assert d["iterations"] == d["probe_iterations"] == 5 and d["argv_len"] > 0, d
+for operation in ("probe", "plan", "plan_to_json", "json_parse", "argv_copy"):
+    times = d[operation]
+    assert 0 <= times["min_us"] <= times["median_us"] <= times["p95_us"] <= times["max_us"], times
+print("bench ok: plan median %.1f us" % d["plan"]["median_us"])'
 
 step "stop"
 "$HAYATE" stop demo --timeout 8
@@ -304,13 +420,67 @@ for operation in 'disk create custom --force' 'disk resize custom --size +1G' 'd
 done
 [[ $(cat "$HAYATE_DATA_DIR/vms/custom/disk.qcow2") == local && $(cat "$E/custom disk.qcow2") == external ]] || fail "modified wrong disk"
 
+step "invalid or outdated plans never start QEMU"
+cp "$E/argv.log" "$E/previous-argv"
+for test in memory size ram disk duplicate errors argument nul qmp qmp-type qmp-duplicate; do
+  python3 - "$E/active.json" "$test" > "$VM/plan.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as source:
+    plan = json.load(source)
+args, test = plan["argv"], sys.argv[2]
+drive = next(index for index, value in enumerate(args) if value.startswith("id=MacHDD,"))
+backend = next(index for index, value in enumerate(args) if value.startswith("memory-backend-ram,"))
+if test == "memory":
+    plan["memory_mib"] = 2147483647
+    args[args.index("-m") + 1] = "2147483647M"
+    args[backend] = "memory-backend-ram,id=ram,size=2147483647M,share=on"
+elif test == "size":
+    args.extend(["-m", "8192M"])
+elif test == "ram":
+    args[backend] += ",size=8192M"
+elif test == "disk":
+    args[drive] = "id=MacHDD,file=missing-disk.qcow2"
+elif test == "duplicate":
+    args.extend(["-drive", args[drive]])
+elif test == "errors":
+    plan["errors"] = ["broken plan"]
+elif test == "argument":
+    args.append(None)
+elif test == "nul":
+    args.append("invalid\0option")
+elif test == "qmp":
+    args[args.index("-qmp") + 1] = "unix:wrong.sock,server=on,wait=off"
+elif test == "qmp-type":
+    plan["qmp"] = 123
+    args[args.index("-qmp") + 1] = "unix:,server=on,wait=off"
+elif test == "qmp-duplicate":
+    args.extend(["-qmp", args[args.index("-qmp") + 1]])
+json.dump(plan, sys.stdout)
+PY
+  if timeout 4 "$ENGINE" run --plan "$VM/plan.json" > "$E/failure.log" 2>&1; then fail "accepted invalid $test"; fi
+  if [[ $test == memory ]]; then grep -q 'not enough memory' "$E/failure.log" || fail "wrong memory diagnostic"; fi
+  if [[ $test == qmp* ]]; then grep -q 'QMP' "$E/failure.log" || fail "wrong QMP diagnostic"; fi
+  cmp "$E/previous-argv" "$E/argv.log" || fail "QEMU started for invalid $test"
+done
+cp "$E/active.json" "$VM/plan.json"
+mkdir "$E/state-dir"
+if timeout 4 "$ENGINE" run --plan "$VM/plan.json" --state "$E/state-dir" > "$E/failure.log" 2>&1; then fail "ignored state write failure"; fi
+grep -q 'cannot save VM state' "$E/failure.log" || fail "missing state write diagnostic"
+cmp "$E/previous-argv" "$E/argv.log" || fail "QEMU started without a state file"
+cmp "$E/original" "$VM/disk.qcow2"
+
 step "saved plan, socket protection and standalone start"
 printf preserve > "$VM/qmp.sock"
 if "$HAYATE" start demo; then fail "replaced ordinary file at QMP path"; fi
 [[ $(cat "$VM/qmp.sock") == preserve ]] || fail "QMP path was modified"
 mv "$VM/qmp.sock" "$E/regular-file"
+sed 's/aio=threads/aio=io_uring/g' "$E/active.json" > "$VM/plan.json"
 "$HAYATE" start demo --json | jqpy 'assert d["started"] and d["qemu_pid"] > 1'
+grep -q 'aio=io_uring' "$VM/plan.json" || fail "rewrote saved plan on fallback"
+grep -q 'aio=threads' "$VM/vm-state.json" || fail "state omits actual AIO backend"
+tail -1 "$E/argv.log" | grep -q 'aio=threads' || fail "custom QEMU probed or offered unverified AIO"
 "$HAYATE" stop demo --timeout 8 --json | jqpy 'assert d["stopped"] and not d["forced"]'
+cp "$E/active.json" "$VM/plan.json"
 
 step "shortcut prerequisites are checked before boot"
 printf '[ssh]\nidentity = "%s/missing-key"\n' "$E" > "$E/no-key.toml"
@@ -381,6 +551,10 @@ for _ in $(seq 1 50); do [[ -s "$HOME/viewer" ]] && break; sleep 0.05; done
 grep -Fxq '127.0.0.1::5903' "$HOME/viewer" || fail "shortcut opened the wrong display"
 [[ $(tail -1 "$HOME/opened") == "open -a 'Заметки'" ]] || fail "VNC shortcut opened the wrong app"
 "$HAYATE" stop demo --timeout 8 --json | jqpy 'assert d["stopped"] and not d["already_stopped"]'
+
+step "a socket and vCPU threads without a QMP reply are not readiness"
+if FAKE_QMP_SILENT=1 "$HAYATE" up demo --detach > "$E/failure.log" 2>&1; then fail "accepted silent QMP"; fi
+grep -q 'failed to start' "$E/failure.log" || fail "missing QMP failure diagnostic"
 
 step "startup failure before QMP or vCPU readiness"
 printf '#!/bin/sh\nsleep 0.4\nexit 1\n' > "$E/not-ready"

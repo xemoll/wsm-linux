@@ -238,6 +238,10 @@ async fn propfind_depth_0_and_1() {
     write_file(&dir.path.join("sub/nested.bin"), [0u8, 1, 2, 3]);
     write_file(&dir.path.join("hello world.txt"), b"space");
     write_file(&dir.path.join("a&b.txt"), b"amp");
+    write_file(
+        &dir.path.join(".wsm.part-0123456789abcdef0123456789abcdef"),
+        b"partial",
+    );
     let server = start_server(&dir.path, false, None).await;
 
     let depth0_body =
@@ -279,7 +283,17 @@ async fn propfind_depth_0_and_1() {
     assert!(text.contains("<D:getcontenttype>text/plain</D:getcontenttype>"));
     assert!(text.contains("<D:resourcetype><D:collection/></D:resourcetype>"));
     assert!(!text.contains("nested.bin"), "depth 1 must not recurse");
+    assert!(!text.contains(".wsm.part-"));
     assert_eq!(count_occurrences(&text, "<D:response>"), 5);
+    let resp = request(
+        server.addr,
+        "GET",
+        "/.wsm.part-0123456789abcdef0123456789abcdef",
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(resp.status, 403);
 
     // Depth 1 on a subdirectory lists its direct children.
     let resp = request(server.addr, "PROPFIND", "/sub/", &[("Depth", "1")], b"").await;
@@ -316,6 +330,20 @@ async fn propfind_depth_0_and_1() {
 }
 
 #[tokio::test]
+async fn small_get_detects_truncation_before_returning_success() {
+    let dir = TempDir::new();
+    let path = dir.path.join("note.txt");
+    write_file(&path, b"not yet truncated");
+    let (file, meta) = handlers::open_regular(&path).await.unwrap();
+    write_file(&path, b"short");
+    let result = handlers::stream_file(file, &HeaderMap::new(), &meta, false).await;
+    assert_eq!(
+        result.unwrap_err().status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+#[tokio::test]
 async fn put_get_head_roundtrip_and_binary() {
     let dir = TempDir::new();
     let server = start_server(&dir.path, false, None).await;
@@ -330,6 +358,32 @@ async fn put_get_head_roundtrip_and_binary() {
     assert_eq!(resp.header("content-length"), Some("11"));
     assert_eq!(resp.header("content-type"), Some("text/plain"));
     assert!(resp.header("last-modified").unwrap().contains("GMT"));
+    let original = resp.header("etag").unwrap();
+    let listing = request(
+        server.addr,
+        "PROPFIND",
+        "/hello.txt",
+        &[("Depth", "0")],
+        b"",
+    )
+    .await;
+    assert!(listing.text().contains(&format!(
+        "<D:getetag>{}</D:getetag>",
+        crate::xml::escape_xml(original)
+    )));
+    for method in ["GET", "HEAD"] {
+        let cached = request(
+            server.addr,
+            method,
+            "/hello.txt",
+            &[("If-None-Match", original), ("Range", "bytes=1-")],
+            b"",
+        )
+        .await;
+        assert_eq!(cached.status, 304);
+        assert_eq!(cached.header("etag"), Some(original));
+        assert!(cached.body.is_empty());
+    }
 
     let resp = request(server.addr, "GET", "/hello.txt?download=1", &[], b"").await;
     assert_eq!(resp.status, 200);
@@ -341,6 +395,21 @@ async fn put_get_head_roundtrip_and_binary() {
     assert_eq!(resp.header("content-length"), Some("11"));
     assert_eq!(resp.header("content-type"), Some("text/plain"));
     assert!(resp.header("last-modified").is_some());
+    assert_eq!(resp.header("etag"), Some(original));
+
+    let replaced = request(server.addr, "PUT", "/hello.txt", &[], b"hello again").await;
+    assert_eq!(replaced.status, 204);
+    let changed = request(
+        server.addr,
+        "GET",
+        "/hello.txt",
+        &[("If-None-Match", original)],
+        b"",
+    )
+    .await;
+    assert_eq!(changed.status, 200);
+    assert_ne!(changed.header("etag"), Some(original));
+    assert_eq!(changed.body, b"hello again");
 
     // Overwrite via PUT returns 204.
     let resp = request(server.addr, "PUT", "/hello.txt", &[], b"bye").await;
@@ -353,7 +422,10 @@ async fn put_get_head_roundtrip_and_binary() {
     assert!(!dir.path.join("missing").exists());
 
     // Binary payload roundtrip.
-    let binary: Vec<u8> = (0..=255u8).chain((0..=255u8).rev()).collect();
+    let binary: Vec<u8> = (0..=250u8)
+        .cycle()
+        .take(2 * crate::protocol::STREAM_CHUNK_BYTES + 13)
+        .collect();
     let resp = request(server.addr, "MKCOL", "/bin", &[], b"").await;
     assert_eq!(resp.status, 201);
     let resp = request(server.addr, "PUT", "/bin/data.bin", &[], &binary).await;
@@ -370,6 +442,61 @@ async fn put_get_head_roundtrip_and_binary() {
         resp.header("content-length"),
         Some(binary.len().to_string().as_str())
     );
+
+    assert_eq!(resp.header("accept-ranges"), Some("bytes"));
+    let resp = request(
+        server.addr,
+        "GET",
+        "/bin/data.bin",
+        &[("Range", "bytes=17-")],
+        b"",
+    )
+    .await;
+    assert_eq!(resp.status, 206);
+    assert_eq!(resp.body, binary[17..]);
+    for length in [16384, 16385] {
+        let range = format!("bytes=17-{}", 16 + length);
+        let part = request(
+            server.addr,
+            "GET",
+            "/bin/data.bin",
+            &[("Range", &range)],
+            b"",
+        )
+        .await;
+        assert_eq!(part.status, 206);
+        assert_eq!(part.body, binary[17..17 + length]);
+    }
+    let resp = request(
+        server.addr,
+        "GET",
+        "/hello.txt",
+        &[("Range", "bytes=-2")],
+        b"",
+    )
+    .await;
+    assert_eq!(resp.header("content-range"), Some("bytes 1-2/3"));
+    assert_eq!(resp.body, b"ye");
+    let resp = request(
+        server.addr,
+        "GET",
+        "/hello.txt",
+        &[("Range", "bytes=3-")],
+        b"",
+    )
+    .await;
+    assert_eq!(resp.status, 416);
+    assert_eq!(resp.header("content-range"), Some("bytes */3"));
+    let resp = request(
+        server.addr,
+        "GET",
+        "/hello.txt",
+        &[("Range", "bytes=1-"), ("If-Range", "old")],
+        b"",
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"bye");
 
     // Collection targets are rejected for GET/HEAD/PUT.
     let resp = request(server.addr, "GET", "/bin", &[], b"").await;

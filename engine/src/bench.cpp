@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -63,20 +64,30 @@ int bench_cli(int argc, char** argv) {
     const int iterations = static_cast<int>(n);
     const int probe_iterations = std::min(iterations, 30);
 
-    Stats probe_stats = measure(probe_iterations, [] { volatile auto h = probe_host(); (void)h; });
     Host host = probe_host();
+    Stats probe_stats = measure(probe_iterations, [] { volatile auto h = probe_host(); (void)h; });
 
+    std::unique_ptr<FILE, int (*)(FILE*)> disk(std::tmpfile(), &std::fclose);
+    if (!disk) {
+        std::perror("bench: tmpfile");
+        return 1;
+    }
     PlanSpec spec;
     spec.name = "bench";
     spec.vm_dir = "/tmp/hayate-bench";
-    spec.disk = "/dev/null";
+    spec.disk = "/proc/self/fd/" + std::to_string(fileno(disk.get()));
     spec.opencore = "/dev/null";
     spec.ovmf_code = "/dev/null";
     spec.ovmf_vars = "/dev/null";
     spec.profile = "kaze";
-    Stats plan_stats = measure(iterations, [&] { volatile auto p = build_plan(host, spec); (void)p; });
-
-    Plan plan = build_plan(host, spec);
+    const auto storage = probe_storage(spec.disk);
+    auto make_plan = [&] { return build_plan(host, spec, storage, false); };
+    Plan plan = make_plan();
+    if (!plan.errors.empty()) {
+        std::fprintf(stderr, "bench: %s\n", plan.errors.front().c_str());
+        return 1;
+    }
+    Stats plan_stats = measure(iterations, make_plan);
     Stats plan_json_stats = measure(iterations, [&] { volatile auto s = plan_to_json(plan); (void)s; });
     std::string pj = plan_to_json(plan);
     Stats parse_stats = measure(iterations, [&] { volatile auto v = json_parse(pj); (void)v; });

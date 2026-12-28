@@ -42,7 +42,7 @@ struct LatencyReport {
     bool has_nonstop_tsc = false;
     bool has_avic = false;
     bool has_npt = false;
-    bool has_io_uring_kernel = false;
+    bool io_uring_ready = false;
     std::string kernel_version;
 
     uint64_t hugepages_2m_total = 0;
@@ -60,7 +60,7 @@ struct LatencyReport {
 };
 
 LatencyReport analyze_latency();
-LatencyReport analyze_latency_with_host(const Host& h);
+LatencyReport analyze_latency_with_host(const Host& h, bool check_io = true);
 int compute_jitter_score(const LatencyReport& r);
 std::string latency_grade(int score);
 std::string latency_to_json(const LatencyReport& r);

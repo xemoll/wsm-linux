@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <sched.h>
 #include <string>
 #include <sys/socket.h>
@@ -101,9 +102,12 @@ static void test_probe() {
 }
 
 static std::string make_tmpdir() {
-    std::string d = "/tmp/hayate-engine-test-" + std::to_string(::getpid());
-    mkdir_p(d);
-    return d;
+    static const std::string dir = [] {
+        char pattern[] = "/tmp/hayate-engine-test-XXXXXX";
+        if (!::mkdtemp(pattern)) std::exit(1);
+        return std::string(pattern);
+    }();
+    return dir;
 }
 
 static void touch(const std::string& p) {
@@ -111,8 +115,103 @@ static void touch(const std::string& p) {
     if (fd >= 0) ::close(fd);
 }
 
+static void test_storage() {
+    const auto state = make_tmpdir() + "/state";
+    const auto stale = state + ".tmp." + std::to_string(::getpid());
+    CHECK(write_file_atomic(state, "old"));
+    CHECK(::symlink(state.c_str(), stale.c_str()) == 0);
+    CHECK(write_file_atomic(state, "new"));
+    CHECK_EQ(read_file(state), "new");
+    CHECK_EQ(read_symlink(stale), state);
+    struct stat mode{};
+    CHECK(::stat(state.c_str(), &mode) == 0 && (mode.st_mode & 0777) == 0600);
+    CHECK(!write_file_atomic(make_tmpdir(), "invalid"));
+    CHECK_EQ(read_file(state), "new");
+    const auto root = make_tmpdir() + "/sys";
+    for (const std::string device : {"nvme0n1", "sda", "sdb", "loop0"}) {
+        CHECK(mkdir_p(root + "/" + device + "/queue"));
+        CHECK(write_file_atomic(root + "/" + device + "/queue/rotational", device == "sda" ? "1" : "0"));
+    }
+    CHECK(mkdir_p(root + "/nvme0n1/nvme0n1p2"));
+    touch(root + "/nvme0n1/nvme0n1p2/partition");
+    CHECK(::symlink("nvme0n1/nvme0n1p2", (root + "/nvme0n1p2").c_str()) == 0);
+    CHECK(mkdir_p(root + "/dm-0/slaves/nvme0n1p2"));
+    CHECK_EQ(block_kind("dm-0", root), "nvme");
+    CHECK_EQ(block_kind("sdb", root), "ssd");
+    CHECK_EQ(block_kind("loop0", root), "unknown");
+    CHECK_EQ(block_kind("absent", root), "unknown");
+    CHECK(mkdir_p(root + "/dm-0/slaves/sda"));
+    CHECK_EQ(block_kind("dm-0", root), "hdd");
+    const auto link = root + "/image link";
+    CHECK(::symlink("sda/queue/rotational", link.c_str()) == 0);
+    const auto storage = probe_storage(link);
+    CHECK(storage.total_bytes > 0);
+    CHECK_EQ(storage.total_bytes, probe_storage(root).total_bytes);
+    CHECK_EQ(probe_storage(root + "/absent").kind, "unknown");
+}
+
+static void test_resource_limits() {
+    const auto root = make_tmpdir() + "/groups";
+    Host host;
+    host.mem_total_kib = 32ULL << 20;
+    host.mem_available_kib = 16ULL << 20;
+    CHECK(write_file_atomic(root + "/app/cpu.max", "250000 100000"));
+    CHECK(write_file_atomic(root + "/app/child/cpu.max", "max 100000"));
+    CHECK(write_file_atomic(root + "/app/memory.max", "8589934592"));
+    CHECK(write_file_atomic(root + "/app/memory.current", "5368709120"));
+    CHECK(write_file_atomic(root + "/app/child/memory.max", "4294967296"));
+    CHECK(write_file_atomic(root + "/app/child/memory.current", "0"));
+    apply_cgroup_limits(host, root, "/app/child");
+    CHECK_EQ(host.cpu_quota, 2);
+    CHECK_EQ(host.memory_total_mib(), 4096);
+    CHECK_EQ(host.memory_available_mib(), 3072);
+    host.hugepage_size_kib = 2048;
+    host.hugepages_writable = true;
+    host.hugepages_free = 4096;
+    CHECK(write_file_atomic(root + "/app/hugetlb.2MB.max", "4294967296"));
+    CHECK(write_file_atomic(root + "/app/hugetlb.2MB.current", "1073741824"));
+    CHECK(write_file_atomic(root + "/app/child/hugetlb.2MB.max", "max"));
+    CHECK(write_file_atomic(root + "/app/memory.high", "7516192768"));
+    CHECK(write_file_atomic(root + "/app/child/memory.high", "max"));
+    apply_cgroup_limits(host, root, "/app/child");
+    CHECK_EQ(host.memory_available_mib(), 3072);
+    CHECK_EQ(host.auto_available_mib(), 2048ULL);
+    CHECK_EQ(host.hugepages_available_mib(), 3072ULL);
+    CHECK(write_file_atomic(root + "/app/child/hugetlb.2MB.max", "0"));
+    CHECK(write_file_atomic(root + "/app/child/hugetlb.2MB.current", "0"));
+    CHECK(write_file_atomic(root + "/app/child/cpu.max", "50000 100000"));
+    CHECK(write_file_atomic(root + "/app/child/memory.current", "4294967297"));
+    apply_cgroup_limits(host, root, "/app/child");
+    CHECK_EQ(host.cpu_quota, 1);
+    CHECK_EQ(host.memory_available_mib(), 0);
+    CHECK_EQ(host.hugepages_available_mib(), 0ULL);
+    const auto drm = make_tmpdir() + "/drm";
+    probe_drm(host, drm);
+    CHECK(host.gpu_vendors.empty());
+    CHECK(write_file_atomic(drm + "/card0/device/vendor", "0x8086"));
+    CHECK(write_file_atomic(drm + "/card1/device/vendor", "0x1002"));
+    CHECK(write_file_atomic(drm + "/card1-HDMI-A-1/device/vendor", "0x10de"));
+    probe_drm(host, drm);
+    CHECK(!host.nvidia_gpu);
+    CHECK_EQ(host.gpu_vendors, (std::vector<std::string>{"Intel", "AMD"}));
+    CHECK(write_file_atomic(drm + "/card2/device/vendor", "0x10de"));
+    CHECK(write_file_atomic(drm + "/card3/device/vendor", "0xabcd"));
+    host.nvidia_gpu = true;
+    probe_drm(host, drm);
+    CHECK(host.nvidia_gpu);
+    CHECK_EQ(host.drm_card, "card2");
+    CHECK_EQ(host.gpu_vendors, (std::vector<std::string>{"Intel", "AMD", "NVIDIA", "unknown"}));
+    CHECK_EQ(json_parse(host_to_json(host)).at("gpu").at("vendors").as_array().size(), size_t(4));
+}
+
 static void test_planner() {
     Host h = probe_host();
+    h.cpu_quota = 0;
+    h.cpu_pressure = 0;
+    h.memory_pressure = 0;
+    h.high_available_kib = UINT64_MAX;
+    h.hugepages_writable = false;
+    h.hugepage_limit_mib = UINT64_MAX;
     h.mem_total_kib = 16384 * 1024;
     h.mem_available_kib = 12288 * 1024;
     std::string dir = make_tmpdir();
@@ -148,6 +247,21 @@ static void test_planner() {
         auto explicit_cpus = s;
         explicit_cpus.cpus = 8;
         CHECK_EQ(build_plan(desktop, explicit_cpus).vcpus, 8);
+        for (int core = 8; core < 16; ++core) desktop.cores.push_back({1, core, {core, core + 16}});
+        desktop.logical_cpus = 24;
+        desktop.threads_per_core = 2;
+        CHECK_EQ(build_plan(desktop, s).vcpus, 14);
+        desktop.cpu_pressure = 35;
+        CHECK_EQ(build_plan(desktop, s).vcpus, 13);
+        desktop.cpu_quota = 1;
+        CHECK_EQ(build_plan(desktop, explicit_cpus).vcpus, 1);
+        CHECK_EQ(build_plan(desktop, s).vcpus, 1);
+        desktop.has_avx = desktop.has_xsave = desktop.has_aes = false;
+        desktop.has_fma = desktop.has_avx2 = true;
+        const auto old_cpu = build_plan(desktop, s);
+        CHECK(old_cpu.cpu_arg.find(",-avx2") != std::string::npos);
+        CHECK(old_cpu.cpu_arg.find(",-fma") != std::string::npos);
+        CHECK(old_cpu.cpu_arg.find(",-aes") != std::string::npos);
     }
     {
         auto constrained = h;
@@ -159,6 +273,49 @@ static void test_planner() {
         const auto minimal = build_plan(constrained, s);
         CHECK(minimal.errors.empty());
         CHECK_EQ(minimal.memory_mib, 1024);
+        CHECK(json_parse(plan_to_json(minimal)).at("memory_auto").as_bool());
+        auto small = s;
+        small.memory_mib = 768;
+        constrained.mem_available_kib = (2048 + 767) * 1024;
+        CHECK(!build_plan(constrained, small).errors.empty());
+        constrained.mem_available_kib += 1024;
+        CHECK(build_plan(constrained, small).errors.empty());
+        small.memory_mib = 256;
+        CHECK_EQ(build_plan(constrained, small).memory_mib, 256);
+        CHECK(!build_plan(constrained, small).memory_auto);
+        constrained.mem_total_kib = 32ULL << 20;
+        constrained.mem_available_kib = 10ULL << 20;
+        CHECK_EQ(build_plan(constrained, s).memory_mib, 6144);
+        constrained.memory_pressure = 3;
+        CHECK_EQ(build_plan(constrained, s).memory_mib, 5120);
+        constrained.high_available_kib = 8ULL << 20;
+        CHECK_EQ(build_plan(constrained, s).memory_mib, 3072);
+        small.memory_mib = 7168;
+        CHECK_EQ(build_plan(constrained, small).memory_mib, 7168);
+        constrained.hugepages_writable = true;
+        constrained.hugepage_size_kib = 2048;
+        constrained.hugepages_free = 4096;
+        constrained.hugepages_reserved = 512;
+        constrained.mem_available_kib = 3ULL << 20;
+        const auto pooled = build_plan(constrained, s);
+        CHECK(pooled.errors.empty());
+        CHECK(pooled.hugepages);
+        CHECK_EQ(pooled.host_reserve_mib, Host::min_reserve_mib);
+        CHECK_EQ(pooled.memory_mib, 7168);
+        auto light = s;
+        light.profile = "shizuku";
+        const auto light_plan = build_plan(constrained, light);
+        CHECK(light_plan.errors.empty());
+        CHECK(light_plan.hugepages);
+        CHECK_EQ(light_plan.memory_mib, 4096);
+        light.hugepages = 0;
+        CHECK(!build_plan(constrained, light).errors.empty());
+        light.hugepages = -1;
+        constrained.hugepages_reserved = 2049;
+        CHECK(!build_plan(constrained, light).hugepages);
+        constrained.hugepages_reserved = 4097;
+        CHECK_EQ(constrained.hugepages_available_mib(), uint64_t(0));
+        CHECK(!build_plan(constrained, s).errors.empty());
     }
     CHECK_EQ(p.vcpu_cpus.size(), static_cast<size_t>(p.vcpus));
     CHECK(!p.argv.empty());
@@ -237,6 +394,9 @@ static void test_planner() {
         }
         CHECK(has_ksm);
         CHECK(!has_ehci);
+        ss.disk_bus = "virtio";
+        const auto quiet = build_plan(h, ss);
+        CHECK_EQ(std::count(quiet.argv.begin(), quiet.argv.end(), "iothread,id=io1,poll-max-ns=0"), 1);
     }
 
     // explicit huge vcpus gets clamped
@@ -292,6 +452,8 @@ static void test_planner() {
         PlanSpec bad = s; bad.disk = dir + "/nope.img";
         Plan bp = build_plan(h, bad);
         CHECK(!bp.errors.empty());
+        bad.disk = dir;
+        CHECK(!build_plan(h, bad).errors.empty());
     }
 
     // json shape
@@ -410,7 +572,7 @@ static void test_planner() {
         Plan bp = build_plan(h, big);
         bool has_big_vga = false, big_tablet = false, big_mouse = false;
         for (const auto& tok : bp.argv) {
-            if (tok.find("VGA,vgamem_mb=15,xres=2560,yres=1440,xmax=2560,ymax=1440") != std::string::npos) has_big_vga = true;
+            if (tok.find("VGA,vgamem_mb=16,xres=2560,yres=1440,xmax=2560,ymax=1440") != std::string::npos) has_big_vga = true;
             if (tok == "usb-tablet,bus=xhci.0") big_tablet = true;
             if (tok == "usb-mouse,bus=xhci.0") big_mouse = true;
         }
@@ -419,24 +581,47 @@ static void test_planner() {
         CHECK(big_mouse);
     }
 
-    // Rotational HDD: warn about slow cache/aio choices; auto stays writeback+threads.
     {
-        Host rh = h;
-        rh.disk_rotational = true;
-        rh.disk_device = "sda";
-        PlanSpec rs = s;
-        rs.cache = "none";
-        rs.aio = "io_uring";
-        Plan rp = build_plan(rh, rs);
-        CHECK_EQ(rp.cache, std::string("none"));
-        CHECK_EQ(rp.aio, std::string("io_uring"));
-        bool warned_disk = false, warned_aio = false;
-        for (const auto& w : rp.warnings) {
-            if (w.find("rotational HDD") != std::string::npos) warned_disk = true;
-            if (w.find("io_uring with random") != std::string::npos) warned_aio = true;
+        for (const std::string kind : {"ssd", "nvme", "hdd", "tmpfs", "unknown"}) {
+            Storage storage{kind, "dm-1"};
+            const auto automatic = build_plan(h, s, storage, true);
+            CHECK_EQ(automatic.cache, "writeback");
+            CHECK_EQ(automatic.disk_bus, "sata");
+            CHECK_EQ(automatic.io_uring, kind == "ssd" || kind == "nvme");
+            CHECK_EQ(automatic.aio, automatic.io_uring ? "io_uring" : "threads");
+            const auto serialized = json_parse(plan_to_json(automatic));
+            CHECK_EQ(serialized.at("storage").at("kind").as_string(), kind);
+            CHECK_EQ(std::count(automatic.argv.begin(), automatic.argv.end(), "ide-hd,bus=sata.4,drive=MacHDD,rotation_rate=1"), automatic.io_uring ? 1 : 0);
+            CHECK_EQ(build_plan(h, s, storage, false).aio, "threads");
+            auto manual = s;
+            manual.aio = "threads";
+            CHECK_EQ(build_plan(h, manual, storage, true).aio, "threads");
+            manual.cache = "none";
+            manual.aio = "io_uring";
+            const auto requested = build_plan(h, manual, storage, true);
+            CHECK_EQ(requested.cache, "none");
+            CHECK_EQ(requested.aio, "io_uring");
+            CHECK_EQ(build_plan(h, manual, storage, false).aio, "threads");
+            if (kind == "hdd") {
+                CHECK(std::any_of(requested.warnings.begin(), requested.warnings.end(), [](const auto& warning) {
+                    return warning.find("rotational HDD") != std::string::npos;
+                }));
+            }
         }
-        CHECK(warned_disk);
-        CHECK(warned_aio);
+        Storage full{"ssd", "sda", 8ULL << 30, 0};
+        CHECK(!build_plan(h, s, full, true).errors.empty());
+        full.available_bytes = full.total_bytes;
+        full.read_only = true;
+        CHECK(!build_plan(h, s, full, false).errors.empty());
+        auto invalid = s;
+        invalid.disk += ",other";
+        touch(invalid.disk);
+        CHECK(!build_plan(h, invalid).errors.empty());
+        auto deep = s;
+        deep.vm_dir = "/" + std::string(sizeof(sockaddr_un::sun_path) - sizeof("/qmp.sock") - 1, 'a');
+        CHECK(build_plan(h, deep, {}, false).errors.empty());
+        deep.vm_dir += 'a';
+        CHECK(!build_plan(h, deep, {}, false).errors.empty());
     }
 
     // audio_device=both attaches both usb-audio and hda-duplex
@@ -584,7 +769,9 @@ static void test_scheduler() {
     ideal.hugepages_2m_total = 4096;
     ideal.thp_enabled = "madvise";
     ideal.has_nonstop_tsc = true;
-    ideal.has_io_uring_kernel = true;
+    CHECK(v.at("io_uring_ready").is_bool());
+    CHECK_EQ(compute_jitter_score(ideal), 100);
+    ideal.hugepages_2m_total = 0;
     CHECK_EQ(compute_jitter_score(ideal), 100);
     CHECK_EQ(latency_grade(100), std::string("A"));
 
@@ -664,11 +851,14 @@ int main() {
     test_json();
     test_cpu_list();
     test_probe();
+    test_storage();
+    test_resource_limits();
     test_cache_and_capture();
     test_planner();
     test_qmp_full();
     test_memopt();
     test_scheduler();
+    std::filesystem::remove_all(make_tmpdir());
     if (g_failures) {
         std::fprintf(stderr, "%d test(s) failed\n", g_failures);
         return 1;

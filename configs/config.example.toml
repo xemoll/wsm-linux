@@ -35,14 +35,14 @@ audio_device = "usb-audio"
 display = "vnc"
 # Optional QEMU keymap (-k LAYOUT), e.g. "en-us" or "ru" ("" = auto).
 keymap = ""
-# Pointing device mode: both (seamless cursor + scroll wheel), tablet (absolute), or mouse (relative).
+# Pointer: tablet (absolute, with wheel), mouse (relative) or both (may drift).
 mouse = "tablet"
 # 2 MiB hugepages: -1 = auto (use the pool if it is large enough), 0 = off, 1 = on.
 hugepages = -1
 
-# Disk cache: auto | none | writeback | unsafe.
+# Disk cache: auto uses writeback. none requires direct I/O. Avoid unsafe.
 cache = "auto"
-# Async I/O: auto | io_uring | threads.
+# Async I/O: auto tests io_uring on SSD/NVMe and otherwise uses threads.
 aio = "auto"
 # Disk controller: sata | nvme | virtio.
 disk_bus = "sata"

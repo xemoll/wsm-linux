@@ -42,8 +42,8 @@ bool write_file_atomic(const std::string& path, std::string_view content, std::s
         if (err) *err = "cannot create directory " + dir + ": " + std::strerror(errno);
         return false;
     }
-    std::string tmp = path + ".tmp." + std::to_string(::getpid());
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    std::string tmp = path + ".tmp.XXXXXX";
+    int fd = ::mkostemp(tmp.data(), O_CLOEXEC);
     if (fd < 0) {
         if (err) *err = "cannot open " + tmp + ": " + std::strerror(errno);
         return false;
@@ -51,8 +51,9 @@ bool write_file_atomic(const std::string& path, std::string_view content, std::s
     size_t off = 0;
     while (off < content.size()) {
         ssize_t n = ::write(fd, content.data() + off, content.size() - off);
-        if (n < 0) {
-            if (errno == EINTR) continue;
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            if (n == 0) errno = EIO;
             if (err) *err = std::string("write failed: ") + std::strerror(errno);
             ::close(fd);
             ::unlink(tmp.c_str());
@@ -60,8 +61,10 @@ bool write_file_atomic(const std::string& path, std::string_view content, std::s
         }
         off += static_cast<size_t>(n);
     }
-    if (::fsync(fd) != 0 || ::close(fd) != 0) {
-        if (err) *err = std::string("close failed: ") + std::strerror(errno);
+    int failure = ::fsync(fd) == 0 ? 0 : errno;
+    if (::close(fd) != 0 && !failure) failure = errno;
+    if (failure) {
+        if (err) *err = std::string("file sync failed: ") + std::strerror(failure);
         ::unlink(tmp.c_str());
         return false;
     }
@@ -70,6 +73,13 @@ bool write_file_atomic(const std::string& path, std::string_view content, std::s
         ::unlink(tmp.c_str());
         return false;
     }
+    int parent = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (parent < 0 || ::fsync(parent) != 0) {
+        if (err) *err = "published " + path + " but cannot sync directory: " + std::strerror(errno);
+        if (parent >= 0) ::close(parent);
+        return false;
+    }
+    ::close(parent);
     return true;
 }
 

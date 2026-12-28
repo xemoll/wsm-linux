@@ -11,6 +11,15 @@ pub fn publish_file<T>(
     replace: bool,
     write: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<T> {
+    publish_file_if(path, replace, |_| Ok(true), write)
+}
+
+pub fn publish_file_if<T>(
+    path: &Path,
+    replace: bool,
+    accept: impl FnOnce(&File) -> Result<bool>,
+    write: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
     let tmp = path.with_added_extension(format!("{}.tmp", std::process::id()));
     let file = File::options()
         .write(true)
@@ -21,7 +30,9 @@ pub fn publish_file<T>(
     let result: Result<T> = (|| {
         let value = write(&tmp)?;
         file.sync_all()?;
-        if replace {
+        if !accept(&file)? {
+            fs::remove_file(&tmp)?;
+        } else if replace {
             fs::rename(&tmp, path)?;
         } else {
             fs::hard_link(&tmp, path)?;
@@ -31,7 +42,15 @@ pub fn publish_file<T>(
     if !replace || result.is_err() {
         let _ = fs::remove_file(tmp);
     }
-    result.with_context(|| format!("cannot publish {}", path.display()))
+    let value = result.with_context(|| format!("cannot publish {}", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("published {} but cannot sync directory", path.display()))?;
+    Ok(value)
 }
 
 pub fn print_json(v: &Value) -> Result<()> {

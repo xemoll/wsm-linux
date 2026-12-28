@@ -32,6 +32,7 @@ pub fn convert_dmg_to_img(dmg: &std::path::Path, out_img: &std::path::Path) -> a
     let pending = http::PendingFile::new(out_img)?;
     let tmp = &pending.0;
     let output = std::process::Command::new(&exe)
+        .env_remove("WSM_OSK")
         .arg("-s")
         .arg(dmg)
         .arg(tmp)

@@ -10,8 +10,8 @@ use anyhow::{bail, Context, Result};
 use hayate_proto::config::Config;
 use hayate_proto::paths;
 use hayate_share::protocol::{
-    cleanup_stale_temp_files, format_bytes, macos_pull_command, macos_push_command,
-    scan_transfer_dir, sha256_file, summarize_transfer_dir,
+    cleanup_stale_temp_files, format_bytes, is_temp_upload_name, macos_pull_command,
+    macos_push_command, scan_transfer_dir, sha256_file, summarize_transfer_dir,
 };
 #[cfg(test)]
 use hayate_share::protocol::{is_macos_software_artifact, TransferEntry};
@@ -516,9 +516,16 @@ pub fn cmd_transfer(ctx: &Ctx, cfg: &Config, cmd: &TransferCmd) -> Result<i32> {
                 fs::read_dir(&root).with_context(|| format!("cannot read {}", root.display()))?
             {
                 let entry = entry?;
-                let meta = entry.metadata()?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_temp_upload_name(&name) {
+                    continue;
+                }
+                let meta = match entry.metadata() {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    result => result?,
+                };
                 if meta.is_file() {
-                    files.push((entry.file_name().to_string_lossy().into_owned(), meta.len()));
+                    files.push((name, meta.len()));
                 }
             }
             files.sort_by(|a, b| a.0.cmp(&b.0));

@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 
 /// Seconds between automatic data refreshes.
 pub const AUTO_REFRESH_SECS: u64 = 1;
-/// Seconds between host-wide probes (`latency` + `memopt`).
 pub const HOST_REFRESH_SECS: u64 = 5;
 /// Number of history samples kept per VM / host.
 pub const HISTORY_CAP: usize = 120;
@@ -1463,7 +1462,7 @@ mod tests {
 
     fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "hayate-tui-app-{tag}-{}-{}",
+            "wsm-app-{tag}-{}-{:x}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

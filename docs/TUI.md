@@ -139,10 +139,12 @@ after confirmation. Both can lose unsaved work.
 ### Cloning
 
 Press `c` and edit the suggested `<name>-copy`. The source must be stopped.
-While holding the VM lock, the TUI copies local `.qcow2`, `.img`, `.raw`,
-`.iso` and firmware `.fd` files to a private staging directory. It uses GNU
-`cp --reflink=auto --sparse=always`. Linked images and unsupported writable
-external drives are refused rather than shared with the original.
+While holding the VM lock, the TUI validates the plan and paths before
+copying any images. It refuses ambiguous disks, linked images and unsupported
+writable external drives. A single low-priority GNU `cp --reflink=auto
+--sparse=always` copies local `.qcow2`, `.img`, `.raw`, `.iso` and firmware
+`.fd` files to a private staging directory. On filesystems without reflinks,
+allow enough space for another copy.
 
 The clone gets its own paths, SSH port, VNC display (if enabled) and network
 MAC for standard plans. Only the completed directory is published. An
@@ -325,7 +327,7 @@ stray keystroke cannot accidentally kill a guest.
   navigation keys can share one redraw within an 8 ms window. Page sizes
   follow the terminal dimensions.
 - Auto-refresh runs at most once per second (`AUTO_REFRESH_SECS`).
-- One background worker checks host latency and memory in sequence every
+- One background worker samples latency and memory in a single process every
   five seconds. The file count is reused while its directory watch is valid.
 - Launch, clone, delete, application requests, VNC and QMP controls run
   outside the input loop. The busy indicator identifies the current action.
@@ -333,7 +335,7 @@ stray keystroke cannot accidentally kill a guest.
   Host probes remain rate-limited.
 - `Space` pauses auto-refresh without closing the UI; the header shows a
   `paused` badge.
-- Tests use `App::without_host_probes`, which skips latency/memopt probes and
+- Tests use `App::without_host_probes`, which skips dashboard probes and
   runs against a temporary directory so no host state is touched.
 
 ## 15. Module structure

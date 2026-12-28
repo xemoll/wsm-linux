@@ -10,163 +10,76 @@ use std::fs;
 
 use super::{util, Ctx};
 
-#[derive(Debug, Clone)]
-pub struct HostSpec {
-    pub cores: i64,
-    pub total_mem_mib: i64,
-    pub is_amd: bool,
-    pub has_nvidia: bool,
-    pub io_uring_ready: bool,
-    pub hugepages_free_mib: i64,
-}
-
-impl HostSpec {
-    pub fn from_probe(probe: &Value, latency: &Value) -> Self {
-        let cores = probe
-            .pointer("/cpu/cores")
-            .and_then(Value::as_i64)
-            .unwrap_or(2)
-            .max(1);
-        let total_mem_mib = probe
-            .pointer("/memory/total_mib")
-            .and_then(Value::as_i64)
-            .unwrap_or(4096)
-            .max(1024);
-        let vendor = probe
-            .get("cpu_vendor")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let is_amd = vendor.contains("AMD")
-            || probe.pointer("/cpu/flags/svm").and_then(Value::as_bool) == Some(true);
-        let has_nvidia = probe
-            .pointer("/gpu/nvidia")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let io_uring_ready = latency
-            .get("io_uring_ready")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let hugepages_free_mib = probe
-            .pointer("/hugepages/available_mib")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        Self {
-            cores,
-            total_mem_mib,
-            is_amd,
-            has_nvidia,
-            io_uring_ready,
-            hugepages_free_mib,
-        }
+fn recommend_config(mut cfg: Config, host: &Value, profile: &str) -> (Config, Vec<String>) {
+    let cores = host["cpu"]["cores"].as_i64().unwrap_or(1).max(1);
+    let headroom = match cores {
+        8.. => 2,
+        4.. => 1,
+        _ => 0,
+    };
+    let mut recommended = host["cpu"]["recommended_vcpus"]
+        .as_i64()
+        .unwrap_or(cores - headroom)
+        .clamp(1, cores);
+    let small = profile == "shizuku";
+    if profile == "hayate" && cores > 1 && host["cpu"]["threads_per_core"] == 1 {
+        recommended = recommended.min(cores - 1);
     }
-}
-
-/// Compute an optimal `Config` for the given host and profile.
-pub fn recommend_config(host: &HostSpec, profile: &str) -> (Config, Vec<String>) {
-    let mut cfg = Config::default();
-    let mut rationale = Vec::new();
-    let prof = match profile {
-        "hayate" | "shizuku" | "kaze" => profile,
-        _ => "kaze",
-    };
-    cfg.profile = prof.to_string();
-
-    // Reserve physical cores for the Linux host so the desktop never stutters.
-    cfg.cpus = match prof {
-        "shizuku" => host.cores.min(2),
-        "hayate" => {
-            if host.cores >= 8 {
-                host.cores - 2
-            } else if host.cores >= 4 {
-                host.cores - 1
-            } else {
-                host.cores
-            }
-        }
-        _ => host.cores.max(1),
-    };
-    rationale.push(format!(
-        "profile={prof}: {} vCPU(s) out of {} physical core(s) (leaves host headroom to prevent desktop lag)",
-        cfg.cpus, host.cores
-    ));
-
-    // Memory allocation aligned to 256 MiB, reserving ample host RAM.
-    let raw_mem = match prof {
-        "shizuku" => (host.total_mem_mib / 4).clamp(2048, 4096),
-        "hayate" => {
-            if host.total_mem_mib >= 28_000 {
-                12_288
-            } else if host.total_mem_mib >= 15_000 {
-                8_192
-            } else {
-                (host.total_mem_mib - 3072).max(2048)
-            }
-        }
-        _ => {
-            if host.total_mem_mib >= 28_000 {
-                8_192
-            } else if host.total_mem_mib >= 15_000 {
-                6_144
-            } else {
-                (host.total_mem_mib - 3072).max(2048)
-            }
-        }
-    };
-    cfg.memory_mib = (raw_mem / 256) * 256;
-    rationale.push(format!(
-        "memory_mib={} ({:.1} GiB host RAM -> keeps {:.1} GiB free for Linux host)",
-        cfg.memory_mib,
-        host.total_mem_mib as f64 / 1024.0,
-        (host.total_mem_mib - cfg.memory_mib) as f64 / 1024.0
-    ));
-
-    // Native macOS IONVMeFamily is significantly faster than emulated SATA AHCI.
-    cfg.disk_bus = "nvme".into();
-    cfg.cache = if prof == "shizuku" {
-        "writeback".into()
+    if small {
+        recommended = recommended.min(2);
+    }
+    cfg.profile = profile.into();
+    cfg.cpus = cfg.cpus.min(recommended);
+    cfg.memory_mib = cfg.memory_mib.min(if small { 4096 } else { 8192 });
+    let cpu = if cfg.cpus == 0 {
+        format!("auto (currently {recommended} of {cores} cores)")
     } else {
-        "none".into()
+        format!("{} of {cores} cores", cfg.cpus)
     };
-    cfg.aio = if prof != "shizuku" && host.io_uring_ready {
-        "io_uring".into()
+    let memory = if cfg.memory_mib == 0 {
+        format!(
+            "auto (reserve {} MiB for Linux unless using a separate hugepage pool)",
+            host["memory"]["reserve_mib"].as_i64().unwrap_or(2048)
+        )
     } else {
-        "threads".into()
+        format!("up to {} MiB", cfg.memory_mib)
     };
-    rationale.push(format!(
-        "storage: disk_bus=nvme, cache={}, aio={} (native macOS IONVMeFamily)",
-        cfg.cache, cfg.aio
-    ));
-
-    cfg.cpu_model = "macos".into();
-    if host.is_amd {
-        rationale.push("AMD host detected: cpu_model=macos exposes GenuineIntel + host-supported AVX2/FMA/BMI1/BMI2/TSC".into());
-    }
-    cfg.gpu = "vmware-svga".into();
-    if host.has_nvidia {
-        rationale.push(
-            "NVIDIA host GPU detected: using vmware-svga (macOS has no modern NVIDIA driver)"
-                .into(),
-        );
-    }
-    cfg.hugepages = if prof == "shizuku" {
-        0
-    } else if host.hugepages_free_mib >= cfg.memory_mib {
-        1
-    } else {
-        -1
-    };
-    cfg.audio = if prof == "shizuku" { 0 } else { 1 };
-    cfg.audio_backend = "auto".into();
-    cfg.audio_device = "usb-audio".into();
-    cfg.mouse = "tablet".into();
-    if prof != "shizuku" {
-        rationale.push(
-            "audio/voice input: usb-audio duplex (auto PipeWire/PA) works natively in macOS without kexts"
-                .into(),
-        );
-    }
-
+    let rationale = vec![
+        format!("vCPUs: {cpu}; memory: {memory}"),
+        format!(
+            "disk: {}, cache={}, aio={}; automatic I/O is chosen per image at plan time",
+            cfg.disk_bus, cfg.cache, cfg.aio
+        ),
+    ];
     (cfg, rationale)
+}
+
+pub(crate) fn existing_config(ctx: &Ctx, path: &std::path::Path) -> Result<Config> {
+    if path.is_symlink() {
+        anyhow::bail!("configuration is a symlink; use --config with the target path");
+    }
+    if path.try_exists()? {
+        super::load_config(ctx)
+    } else {
+        Ok(Config::default())
+    }
+}
+
+pub(crate) fn save_config(path: &std::path::Path, config: &Config) -> Result<()> {
+    config
+        .validate()
+        .map_err(|errors| anyhow::anyhow!("{}", errors.join("; ")))?;
+    let content = config.to_toml();
+    anyhow::ensure!(!content.is_empty(), "cannot serialize configuration");
+    if path.try_exists()? {
+        let previous = fs::read_to_string(path)?;
+        if previous == content {
+            return Ok(());
+        }
+        super::vm::write_atomic(&path.with_extension("toml.bak"), &previous)
+            .context("cannot back up configuration; original left unchanged")?;
+    }
+    super::vm::write_atomic(path, &content)
 }
 
 fn fmt_cpu_list(v: &Value) -> String {
@@ -251,30 +164,16 @@ pub fn cmd_latency(ctx: &Ctx) -> Result<i32> {
 }
 
 pub fn cmd_optimize(ctx: &Ctx, profile: &str, apply: bool) -> Result<i32> {
+    let config_path = ctx.config_path.clone().unwrap_or_else(paths::config_path);
+    let current = existing_config(ctx, &config_path)?;
     let snapshot = engine::snapshot().context("cannot run hayate-engine snapshot")?;
     let latency = snapshot.latency;
-    let spec = HostSpec::from_probe(&snapshot.host, &latency);
-    let (cfg, rationale) = recommend_config(&spec, profile);
-    let config_path = ctx.config_path.clone().unwrap_or_else(paths::config_path);
-    let toml_out = format!(
-        "# Generated by `wsm-linux optimize --profile {} --apply`\n{}",
-        cfg.profile,
-        cfg.to_toml()
-    );
-
+    let (cfg, rationale) = recommend_config(current, &snapshot.host, profile);
+    cfg.validate()
+        .map_err(|errors| anyhow::anyhow!("{}", errors.join("; ")))?;
     if apply {
-        if let Some(parent) = config_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("cannot create {}", parent.display()))?;
-        }
-        if config_path.is_file() {
-            let backup = config_path.with_extension("toml.bak");
-            let _ = fs::copy(&config_path, &backup);
-        }
-        fs::write(&config_path, &toml_out)
-            .with_context(|| format!("cannot write {}", config_path.display()))?;
+        save_config(&config_path, &cfg)?;
     }
-
     if ctx.json {
         util::print_json(&json!({
             "applied": apply,
@@ -300,7 +199,7 @@ pub fn cmd_optimize(ctx: &Ctx, profile: &str, apply: bool) -> Result<i32> {
             println!("wrote optimized config to {}", config_path.display());
         } else {
             println!("preview (pass --apply to write {}):", config_path.display());
-            println!("{toml_out}");
+            println!("{}", cfg.to_toml());
         }
     }
     Ok(0)
@@ -311,42 +210,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zen3_6c_31g_hayate_profile() {
-        let host = HostSpec {
-            cores: 6,
-            total_mem_mib: 32004,
-            is_amd: true,
-            has_nvidia: true,
-            io_uring_ready: true,
-            hugepages_free_mib: 0,
+    fn recommendations_keep_auto_dynamic_and_honor_user_limits() {
+        let host =
+            json!({"cpu": {"cores": 6, "recommended_vcpus": 3}, "memory": {"reserve_mib": 3840}});
+        let (auto, notes) = recommend_config(Config::default(), &host, "hayate");
+        assert_eq!((auto.cpus, auto.memory_mib), (0, 0));
+        assert!(notes[0].contains("3 of 6") && notes[0].contains("3840"));
+        assert_eq!(auto.disk_bus, "sata");
+        assert_eq!(auto.cache, "auto");
+        assert_eq!(auto.aio, "auto");
+        let manual = Config {
+            cpus: 6,
+            memory_mib: 3072,
+            gpu: "std".into(),
+            disk_bus: "virtio".into(),
+            aio: "threads".into(),
+            qemu_bin: "/custom/qemu".into(),
+            ssh_port: 2345,
+            extra_args: vec!["-S".into()],
+            ..Config::default()
         };
-        let (cfg, notes) = recommend_config(&host, "hayate");
-        assert_eq!(cfg.cpus, 5);
-        assert_eq!(cfg.memory_mib, 12_288);
-        assert_eq!(cfg.disk_bus, "nvme");
-        assert_eq!(cfg.cache, "none");
-        assert_eq!(cfg.aio, "io_uring");
-        assert_eq!(cfg.gpu, "vmware-svga");
-        assert!(cfg.validate().is_ok());
-        assert!(!notes.is_empty());
-    }
-
-    #[test]
-    fn low_ram_shizuku_profile() {
-        let host = HostSpec {
-            cores: 4,
-            total_mem_mib: 8192,
-            is_amd: false,
-            has_nvidia: false,
-            io_uring_ready: false,
-            hugepages_free_mib: 0,
-        };
-        let (cfg, _) = recommend_config(&host, "shizuku");
-        assert_eq!(cfg.cpus, 2);
-        assert_eq!(cfg.memory_mib, 2048);
-        assert_eq!(cfg.cache, "writeback");
-        assert_eq!(cfg.aio, "threads");
-        assert_eq!(cfg.hugepages, 0);
-        assert!(cfg.validate().is_ok());
+        let (tuned, _) = recommend_config(manual.clone(), &host, "kaze");
+        assert_eq!(tuned, Config { cpus: 3, ..manual });
+        let (small, _) = recommend_config(tuned, &host, "shizuku");
+        assert_eq!((small.cpus, small.memory_mib), (2, 3072));
+        assert!(small.validate().is_ok());
     }
 }

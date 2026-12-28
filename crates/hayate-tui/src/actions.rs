@@ -1,9 +1,7 @@
 //! Side-effecting VM operations triggered from the dashboard.
 //!
 //! Starting a VM spawns `hayate-engine run` in its own session, exactly like
-//! the original TUI did. Clone and delete operate on the VM directory and are
-//! implemented without shelling out to extra tools (apart from `cp` for
-//! reflink copies when available).
+//! the original TUI did.
 
 use crate::data::Paths;
 use hayate_proto::engine;
@@ -262,22 +260,18 @@ fn clone_mac(name: &str) -> String {
 }
 
 fn rewrite_plan_for_clone(
-    plan: &Value,
+    mut plan: Value,
     src: &str,
     dst: &str,
     old_vm_dir: &Path,
     new_vm_dir: &Path,
-    ports: (u16, u16),
 ) -> Result<Value, String> {
-    let mut plan = plan.clone();
     let obj = plan.as_object_mut().ok_or("plan.json is not an object")?;
-    let (ssh, display) = ports;
     let old_dir = format!("{}/", old_vm_dir.display());
     let new_dir = format!("{}/", new_vm_dir.display());
-    let old_port = obj.get("ssh_port").and_then(Value::as_i64).unwrap_or(2222);
-    let old_fwd = format!("hostfwd=tcp:127.0.0.1:{old_port}-:");
-    let new_fwd = format!("hostfwd=tcp:127.0.0.1:{ssh}-:");
-    let mut vnc = String::new();
+    let qmp = new_vm_dir.join("qmp.sock");
+    std::os::unix::net::SocketAddr::from_pathname(&qmp)
+        .map_err(|err| format!("invalid QMP socket path: {err}; try a shorter name"))?;
     let argv = obj
         .get_mut("argv")
         .and_then(Value::as_array_mut)
@@ -288,11 +282,6 @@ fn rewrite_plan_for_clone(
         let mut updated = value.replace(&old_dir, &new_dir);
         match option.as_str() {
             "-name" if value == format!("hayate-{src}") => updated = format!("hayate-{dst}"),
-            "-vnc" => {
-                vnc = format!("127.0.0.1:{display}");
-                updated.clone_from(&vnc);
-            }
-            "-netdev" => updated = updated.replace(&old_fwd, &new_fwd),
             "-device" if value.contains("netdev=net0") => {
                 if let Some(mac) = value.split(',').find_map(|item| item.strip_prefix("mac=")) {
                     updated =
@@ -301,10 +290,13 @@ fn rewrite_plan_for_clone(
             }
             "-drive" => {
                 let has = |field| value.split(',').any(|item| item == field);
-                let file = value
+                let mut files = value
                     .split(',')
-                    .find_map(|item| item.strip_prefix("file="))
-                    .ok_or("unsupported drive in plan")?;
+                    .filter_map(|item| item.strip_prefix("file="));
+                let file = files.next().ok_or("unsupported drive in plan")?;
+                if file.is_empty() || files.next().is_some() {
+                    return Err("ambiguous drive in plan".into());
+                }
                 let path = Path::new(file);
                 if path.starts_with(old_vm_dir)
                     && (path.parent() != Some(old_vm_dir) || !image_file(path) || !path.is_file())
@@ -333,10 +325,34 @@ fn rewrite_plan_for_clone(
         *arg = Value::String(updated);
     }
     obj.insert("name".into(), Value::from(dst));
-    obj.insert("qmp".into(), Value::from(format!("{new_dir}qmp.sock")));
-    obj.insert("ssh_port".into(), Value::from(ssh));
-    obj.insert("vnc".into(), Value::from(vnc));
+    obj.insert("qmp".into(), Value::from(qmp.to_string_lossy().as_ref()));
     Ok(plan)
+}
+
+fn assign_clone_ports(plan: &mut Value, (ssh, display): (u16, u16)) -> Result<(), String> {
+    let old_port = plan["ssh_port"].as_i64().unwrap_or(2222);
+    let old_fwd = format!("hostfwd=tcp:127.0.0.1:{old_port}-:");
+    let new_fwd = format!("hostfwd=tcp:127.0.0.1:{ssh}-:");
+    let mut vnc = String::new();
+    let argv = plan["argv"].as_array_mut().ok_or("missing argv in plan")?;
+    let mut args = argv.iter_mut();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            Some("-vnc") => {
+                vnc = format!("127.0.0.1:{display}");
+                *args.next().ok_or("missing VNC address")? = Value::from(vnc.as_str());
+            }
+            Some("-netdev") => {
+                let network = args.next().ok_or("missing network device")?;
+                let options = network.as_str().ok_or("invalid network device")?;
+                *network = Value::from(options.replace(&old_fwd, &new_fwd));
+            }
+            _ => {}
+        }
+    }
+    plan["ssh_port"] = Value::from(ssh);
+    plan["vnc"] = Value::from(vnc);
+    Ok(())
 }
 
 fn image_file(path: &Path) -> bool {
@@ -398,7 +414,12 @@ pub fn clone_vm(paths: &Paths, src: &str, dst: &str) -> Result<PathBuf, String> 
         if plan_file.is_symlink() {
             return Err("cannot clone a linked plan".into());
         }
-        let mut copied_disk = false;
+        let mut copy = Command::new("nice");
+        copy.args(["-n", "5", "cp", "--reflink=auto", "--sparse=always", "-t"])
+            .arg(&staging)
+            .arg("--")
+            .env_remove("WSM_OSK");
+        let mut has_disk = false;
         for entry in fs::read_dir(&src_dir).map_err(|err| err.to_string())? {
             let entry = entry.map_err(|err| err.to_string())?;
             let path = entry.path();
@@ -408,39 +429,39 @@ pub fn clone_vm(paths: &Paths, src: &str, dst: &str) -> Result<PathBuf, String> 
             if !entry.file_type().map_err(|err| err.to_string())?.is_file() {
                 return Err(format!("refusing non-regular image: {}", path.display()));
             }
-            let output = Command::new("cp")
-                .args(["--reflink=auto", "--sparse=always", "--"])
-                .arg(&path)
-                .arg(staging.join(entry.file_name()))
-                .output()
-                .map_err(|err| format!("cannot run cp: {err}"))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "cannot copy {}: {}",
-                    path.display(),
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ));
-            }
+            copy.arg(&path);
             if !path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("fd"))
             {
-                copied_disk = true;
+                has_disk = true;
             }
         }
-        if !copied_disk {
+        if !has_disk {
             return Err(format!("'{src}' has no local disk image to clone"));
+        }
+        let plan = if plan_file.try_exists().map_err(|err| err.to_string())? {
+            let data = fs::read(&plan_file).map_err(|err| format!("cannot read plan: {err}"))?;
+            let value =
+                serde_json::from_slice(&data).map_err(|err| format!("invalid plan: {err}"))?;
+            Some(rewrite_plan_for_clone(value, src, dst, &src_dir, &dst_dir)?)
+        } else {
+            None
+        };
+        let output = copy
+            .output()
+            .map_err(|err| format!("cannot run nice cp: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "cannot copy images: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
         }
         let publish = fs::File::open(&paths.vms_dir).map_err(|err| err.to_string())?;
         publish.lock().map_err(|err| err.to_string())?;
-        if plan_file.try_exists().map_err(|err| err.to_string())? {
-            let text =
-                fs::read_to_string(&plan_file).map_err(|err| format!("cannot read plan: {err}"))?;
-            let value: Value =
-                serde_json::from_str(&text).map_err(|err| format!("invalid plan: {err}"))?;
-            let rewritten =
-                rewrite_plan_for_clone(&value, src, dst, &src_dir, &dst_dir, clone_ports(paths)?)?;
-            let data = serde_json::to_vec_pretty(&rewritten).map_err(|err| err.to_string())?;
+        if let Some(mut plan) = plan {
+            assign_clone_ports(&mut plan, clone_ports(paths)?)?;
+            let data = serde_json::to_vec_pretty(&plan).map_err(|err| err.to_string())?;
             fs::write(staging.join("plan.json"), data)
                 .map_err(|err| format!("cannot write cloned plan: {err}"))?;
         }
@@ -491,8 +512,9 @@ mod tests {
                 "-serial", "file:/data/vms/macos/serial.log"
             ]
         });
-        let out = rewrite_plan_for_clone(&plan, "macos", "macos-copy", old_dir, new_dir, (2223, 0))
-            .unwrap();
+        let mut out =
+            rewrite_plan_for_clone(plan, "macos", "macos-copy", old_dir, new_dir).unwrap();
+        assign_clone_ports(&mut out, (2223, 0)).unwrap();
         assert_eq!(out["name"], "macos-copy");
         assert_eq!(out["ssh_port"], 2223);
         assert_eq!(out["vnc"], "127.0.0.1:0");
@@ -508,7 +530,7 @@ mod tests {
         assert_eq!(argv[6], "user,id=net0,hostfwd=tcp:127.0.0.1:2223-:3022");
         assert_eq!(out["guest_ssh_port"], 3022);
         assert_eq!(argv[8], "file:/data/vms/macos-copy/serial.log");
-        assert!(rewrite_plan_for_clone(&json!([]), "a", "b", old_dir, new_dir, (1, 0)).is_err());
+        assert!(rewrite_plan_for_clone(json!([]), "a", "b", old_dir, new_dir).is_err());
     }
 
     #[test]
@@ -602,6 +624,21 @@ mod tests {
         assert!(clone_vm(&paths, "source", "dst")
             .unwrap_err()
             .contains("missing"));
+        let ambiguous = json!({"argv":["-drive",format!("file={}/disk.qcow2,file=/other/disk.qcow2", source.display())]});
+        fs::write(source.join("plan.json"), ambiguous.to_string()).unwrap();
+        assert!(clone_vm(&paths, "source", "dst").is_err());
+        let long = "a".repeat(64);
+        let nested = Paths::rooted(root.join(&long));
+        let local = nested.vm_dir("src");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(local.join("disk.qcow2"), b"test").unwrap();
+        fs::write(
+            local.join("plan.json"),
+            r#"{"argv":["-name","hayate-src"]}"#,
+        )
+        .unwrap();
+        assert!(clone_vm(&nested, "src", &long).unwrap_err().contains("QMP"));
+        assert!(!nested.vm_dir(&long).exists());
         std::os::unix::fs::symlink(source.join("disk.qcow2"), source.join("alias.img")).unwrap();
         assert!(clone_vm(&paths, "source", "dst")
             .unwrap_err()

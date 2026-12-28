@@ -660,6 +660,17 @@ pub struct Ctx {
 
 fn main() {
     let cli = Cli::parse();
+    if matches!(
+        cli.cmd,
+        Cmd::Setup { .. }
+            | Cmd::Disk {
+                cmd: DiskCmd::Compact { .. }
+            }
+    ) {
+        unsafe {
+            libc::nice(5);
+        }
+    }
     if cli.json && matches!(cli.cmd, Cmd::Open { view: true, .. }) {
         Cli::command()
             .error(
@@ -1044,8 +1055,10 @@ fn cmd_config(ctx: &Ctx, cmd: Option<&ConfigCmd>) -> Result<i32> {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("cannot create {}", parent.display()))?;
             }
-            std::fs::write(&path, Config::template())
-                .with_context(|| format!("cannot write {}", path.display()))?;
+            util::publish_file(&path, *force, |tmp| {
+                Ok(std::fs::write(tmp, Config::template())?)
+            })
+            .with_context(|| format!("cannot write {}", path.display()))?;
             if ctx.json {
                 util::print_json(&serde_json::json!({"written": path}))?;
             } else {

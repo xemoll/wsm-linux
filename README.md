@@ -18,6 +18,17 @@ tar -xzf "$archive" && cd wsm-linux-0.1.0-x86_64-linux && ./wsm-linux doctor
 
 Для запуска ВМ нужен Linux x86‑64 с доступом к `/dev/kvm`, QEMU от 8.2.2 и `qemu-img`. Для установки понадобятся `curl`, `dmg2img` и VNC-клиент, например TigerVNC. Если `doctor` показывает `fail`, сначала исправьте причину. Отсутствие ключа или прошивки может быть отмечено как `warn`, но без них macOS не запустится.
 
+## Если есть SSD
+
+По умолчанию диск ВМ лежит в домашнем каталоге. Если `/home` на HDD, а система на SSD, выберите папку на SSD **до первой установки**. Подставьте свой путь к доступной для записи папке и проверьте, что `doctor` показывает `ssd` или `nvme`:
+
+```bash
+export HAYATE_DATA_DIR="/mnt/ssd/wsm-linux"
+./wsm-linux doctor
+```
+
+В новом терминале повторите `export` или передавайте `--data-dir /mnt/ssd/wsm-linux` каждой команде. Смена папки не переносит старые ВМ: чтобы снова увидеть их, верните прежний путь. Параметр `--disk-bus nvme` меняет только контроллер внутри гостя.
+
 ## Первая установка
 
 В архиве нет macOS, прошивок и ключа Apple SMC. Используйте собственный `WSM_OSK` и соблюдайте условия лицензии Apple. [Как подготовить хост и пройти установку](docs/SETUP-MACOS.md).
@@ -28,12 +39,15 @@ tar -xzf "$archive" && cd wsm-linux-0.1.0-x86_64-linux && ./wsm-linux doctor
 ./wsm-linux setup opencore
 ./wsm-linux setup recovery --product sonoma
 ./wsm-linux disk create macos --size 64G
+./wsm-linux disk info macos
 read -rs -p 'OSK: ' WSM_OSK; echo; export WSM_OSK
 ./wsm-linux up macos --profile shizuku --install --detach
 ./wsm-linux view macos
 ```
 
-При обрыве загрузки повторите `setup recovery` с теми же параметрами. Профиль `shizuku` запрашивает до двух vCPU и 4 ГиБ памяти. Для 4 ГиБ гостю освободите хотя бы 6 ГиБ на хосте. Это экономный вариант, не гарантия плавной работы macOS: графика программная, без Metal.
+При обрыве загрузки повторите `setup recovery` с теми же параметрами. В выводе `disk info` строка `host storage` покажет, где лежит образ.
+
+Если параллельно открыты браузер, чаты или редактор, начните с `shizuku`. В автоматическом режиме это до двух vCPU и 4 ГиБ памяти. Сколько получит ВМ прямо сейчас, покажет `./wsm-linux plan macos --profile shizuku --install` без запуска. Графика программная, без Metal.
 
 После установки выключите гостя через меню macOS. Когда `./wsm-linux status macos` покажет, что ВМ остановлена, один раз выполните `./wsm-linux up macos --profile shizuku --detach`. Так следующий запуск не вернёт вас в установщик.
 

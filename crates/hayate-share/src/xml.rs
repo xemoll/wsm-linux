@@ -11,6 +11,7 @@ pub(crate) struct PropEntry<'a> {
     pub is_dir: bool,
     pub modified: Option<SystemTime>,
     pub len: Option<u64>,
+    pub etag: Option<String>,
     pub content_type: Option<&'a str>,
 }
 
@@ -52,6 +53,11 @@ pub(crate) fn propfind_xml(entries: &[PropEntry<'_>]) -> String {
         if !entry.is_dir {
             if let Some(len) = entry.len {
                 out.push_str(&format!("<D:getcontentlength>{len}</D:getcontentlength>"));
+            }
+            if let Some(etag) = &entry.etag {
+                out.push_str("<D:getetag>");
+                out.push_str(&escape_xml(etag));
+                out.push_str("</D:getetag>");
             }
             if let Some(content_type) = entry.content_type {
                 out.push_str("<D:getcontenttype>");

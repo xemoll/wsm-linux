@@ -33,6 +33,13 @@ pub(crate) struct Existing {
     pub lexical: PathBuf,
 }
 
+pub(crate) fn is_staging(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name.as_encoded_bytes()
+            .starts_with(crate::protocol::STAGING_PREFIX.as_bytes())
+    })
+}
+
 /// Percent-decode a URL path and normalize it into safe path segments.
 ///
 /// Rejects invalid UTF-8 and NUL bytes (400) and `..` traversal segments (403).
@@ -48,6 +55,9 @@ pub(crate) fn decode_url_path(raw: &str) -> Result<Vec<String>, StatusCode> {
         match segment {
             "" | "." => {}
             ".." => return Err(StatusCode::FORBIDDEN),
+            name if name.starts_with(crate::protocol::STAGING_PREFIX) => {
+                return Err(StatusCode::FORBIDDEN)
+            }
             other => segments.push(other.to_owned()),
         }
     }
@@ -103,7 +113,7 @@ pub(crate) async fn resolve_existing(
     let lexical = join_segments(root, segments);
     match tokio::fs::canonicalize(&lexical).await {
         Ok(canonical) => {
-            if canonical.starts_with(root) {
+            if canonical.starts_with(root) && !is_staging(&canonical) {
                 Ok(Some(Existing { canonical, lexical }))
             } else {
                 Err(StatusCode::FORBIDDEN)

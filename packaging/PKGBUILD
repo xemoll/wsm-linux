@@ -4,7 +4,7 @@
 # then:  cd packaging && WSM_SOURCE_SHA256=$(awk 'NR == 1 {print $1}' ../dist/SHA256SUMS) makepkg -si
 pkgname=wsm-linux
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc="Manage macOS virtual machines on Linux with QEMU/KVM and a terminal dashboard"
 url="https://github.com/xemoll/wsm-linux"
 arch=('x86_64')

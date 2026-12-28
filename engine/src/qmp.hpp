@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -43,7 +44,7 @@ private:
     int timeout_ms_ = 3000;
 
     bool send_all(const std::string& data, std::string& err);
-    bool read_line(std::string& line, std::string& err, bool allow_eof = false);
+    bool read_line(std::string& line, std::string& err, std::chrono::steady_clock::time_point deadline);
 };
 
 // CLI entry: `hayate-engine qmp --socket <path> [--timeout ms] <status|quit|ping|execute>`

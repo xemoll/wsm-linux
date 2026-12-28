@@ -78,6 +78,10 @@ pub fn probe() -> Result<Value, EngineError> {
     run_json(&["probe".into()])
 }
 
+pub fn storage(path: &Path) -> Option<Value> {
+    run_json(&["storage".into(), path.to_str()?.into()]).ok()
+}
+
 pub fn bench(iterations: Option<u32>) -> Result<Value, EngineError> {
     let mut args = vec!["bench".to_string()];
     if let Some(n) = iterations {
@@ -305,6 +309,8 @@ pub fn start_detached(dir: &Path, lock: File) -> Result<VmState, String> {
         .map_err(|err| format!("cannot spawn hayate-engine: {err}"))?;
     drop(command);
     let began = Instant::now();
+    let timeout = Duration::from_secs(20);
+    let mut delay = Duration::from_millis(25);
     let reason = loop {
         match child.try_wait() {
             Ok(Some(status)) => break format!("runner exited with {status}"),
@@ -319,10 +325,11 @@ pub fn start_detached(dir: &Path, lock: File) -> Result<VmState, String> {
             Err(err) => break err,
             _ => {}
         }
-        if began.elapsed() >= Duration::from_secs(6) {
-            break "QEMU did not report readiness within 6s".to_string();
+        if began.elapsed() >= timeout {
+            break format!("QMP did not report readiness within {}s", timeout.as_secs());
         }
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(delay.min(timeout.saturating_sub(began.elapsed())));
+        delay = (delay * 2).min(Duration::from_millis(250));
     };
     if matches!(child.try_wait(), Ok(None)) {
         unsafe {
@@ -378,6 +385,10 @@ pub fn memopt(pid: Option<u32>) -> Result<Value, EngineError> {
 
 pub fn latency() -> Result<Value, EngineError> {
     run_json(&["latency".into()])
+}
+
+pub fn dashboard() -> Result<Value, EngineError> {
+    run_json(&["latency".into(), "--dashboard".into()])
 }
 
 /// Host probe and latency analysis collected in a single engine invocation.

@@ -5,17 +5,21 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use futures_util::StreamExt;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
+use tokio_util::io::ReaderStream;
 
 use crate::locks::{self, Lock};
 use crate::path::{
     decode_url_path, destination_segments, guess_mime, href_for, lock_key, resolve_existing,
     resolve_new,
+};
+use crate::protocol::{
+    etag_matches, file_etag, parse_range_header, RangeResult, STAGING_PREFIX, STREAM_CHUNK_BYTES,
 };
 use crate::xml::{self, PropEntry};
 use crate::ShareState;
@@ -65,11 +69,12 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
-fn map_io_error(err: &io::Error) -> Response {
+pub(crate) fn map_io_error(err: &io::Error) -> Response {
     let status = match err.kind() {
         io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
         io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
         io::ErrorKind::AlreadyExists => StatusCode::METHOD_NOT_ALLOWED,
+        io::ErrorKind::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     status_error(status)
@@ -94,15 +99,81 @@ pub(crate) fn options_response() -> Response {
     response
 }
 
-pub(crate) async fn get_or_head(state: &ShareState, parts: Parts, head: bool) -> HandlerResult {
-    let segments = decode_url_path(parts.uri.path()).map_err(status_error)?;
-    let existing = resolve_existing(&state.root, &segments)
+pub(crate) async fn stream_file(
+    mut file: tokio::fs::File,
+    headers: &HeaderMap,
+    meta: &std::fs::Metadata,
+    head: bool,
+) -> HandlerResult {
+    let total = meta.len();
+    let etag = file_etag(meta);
+    let mut response = empty_response(StatusCode::OK);
+    set_header(&mut response, header::ETAG, &etag);
+    set_header(&mut response, header::ACCEPT_RANGES, "bytes");
+    if headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| etag_matches(value, &etag))
+    {
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        return Ok(response);
+    }
+    let range = header_str(headers, "range")
+        .filter(|_| !head && !headers.contains_key(header::IF_RANGE))
+        .map_or(RangeResult::Full, |raw| parse_range_header(raw, total));
+    let length = match range {
+        RangeResult::Full => total,
+        RangeResult::Unsatisfiable => {
+            *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            set_header(
+                &mut response,
+                header::CONTENT_RANGE,
+                &format!("bytes */{total}"),
+            );
+            return Err(response);
+        }
+        RangeResult::Partial(span) => {
+            if span.start > 0 {
+                file.seek(io::SeekFrom::Start(span.start))
+                    .await
+                    .map_err(|err| map_io_error(&err))?;
+            }
+            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+            set_header(
+                &mut response,
+                header::CONTENT_RANGE,
+                &span.content_range_header(total),
+            );
+            span.len()
+        }
+    };
+    set_header(&mut response, header::CONTENT_LENGTH, &length.to_string());
+    if !head && length > 0 {
+        *response.body_mut() = if length <= 16 * 1024 {
+            let mut bytes = vec![0; length as usize];
+            file.read_exact(&mut bytes)
+                .await
+                .map_err(|err| map_io_error(&err))?;
+            Body::from(bytes)
+        } else {
+            let capacity = length.min(STREAM_CHUNK_BYTES as u64) as usize;
+            Body::from_stream(ReaderStream::with_capacity(file.take(length), capacity))
+        };
+    }
+    Ok(response)
+}
+
+pub(crate) async fn open_regular(
+    path: &Path,
+) -> Result<(tokio::fs::File, std::fs::Metadata), Response> {
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
         .await
-        .map_err(status_error)?
-        .ok_or_else(|| error(StatusCode::NOT_FOUND, "Not Found"))?;
-    let meta = tokio::fs::metadata(&existing.canonical)
-        .await
-        .map_err(|_| error(StatusCode::NOT_FOUND, "Not Found"))?;
+        .map_err(|err| map_io_error(&err))?;
+    let meta = file.metadata().await.map_err(|err| map_io_error(&err))?;
     if meta.is_dir() {
         return Err(error(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -112,23 +183,20 @@ pub(crate) async fn get_or_head(state: &ShareState, parts: Parts, head: bool) ->
     if !meta.is_file() {
         return Err(error(StatusCode::METHOD_NOT_ALLOWED, "Not a regular file"));
     }
-    let file = tokio::fs::File::open(&existing.canonical)
+    Ok((file, meta))
+}
+
+pub(crate) async fn get_or_head(state: &ShareState, parts: Parts, head: bool) -> HandlerResult {
+    let segments = decode_url_path(parts.uri.path()).map_err(status_error)?;
+    let existing = resolve_existing(&state.root, &segments)
         .await
-        .map_err(|err| map_io_error(&err))?;
-    let mut response = if head {
-        Response::new(Body::empty())
-    } else {
-        let stream = tokio_util::io::ReaderStream::new(file);
-        Response::new(Body::from_stream(stream))
-    };
+        .map_err(status_error)?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "Not Found"))?;
+    let (file, meta) = open_regular(&existing.canonical).await?;
+    let mut response = stream_file(file, &parts.headers, &meta, head).await?;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(guess_mime(&existing.lexical)),
-    );
-    set_header(
-        &mut response,
-        header::CONTENT_LENGTH,
-        &meta.len().to_string(),
     );
     if let Ok(modified) = meta.modified() {
         set_header(
@@ -163,16 +231,9 @@ fn prop_entry<'a>(
         display_name,
         is_dir,
         modified: meta.modified().ok(),
-        len: if regular && !is_dir {
-            Some(meta.len())
-        } else {
-            None
-        },
-        content_type: if regular && !is_dir {
-            Some(guess_mime(canonical))
-        } else {
-            None
-        },
+        len: regular.then_some(meta.len()),
+        etag: regular.then(|| file_etag(meta)),
+        content_type: regular.then(|| guess_mime(canonical)),
     }
 }
 
@@ -190,45 +251,61 @@ pub(crate) async fn propfind(state: &ShareState, parts: Parts, body: Body) -> Ha
         .map(|value| value.trim() == "0")
         .unwrap_or(false);
 
-    let root_display = display_name_for(&existing.canonical, &segments);
-    let mut children: Vec<(String, PathBuf)> = Vec::new();
-    let mut entries: Vec<PropEntry<'_>> = Vec::new();
-    entries.push(prop_entry(
-        &segments,
-        &existing.canonical,
-        &meta,
-        &root_display,
-    ));
+    let root = state.root.clone();
+    let xml_body = tokio::task::spawn_blocking(move || {
+        let root_display = display_name_for(&existing.canonical, &segments);
+        let mut children = Vec::new();
+        let mut entries: Vec<PropEntry<'_>> = Vec::new();
+        entries.push(prop_entry(
+            &segments,
+            &existing.canonical,
+            &meta,
+            &root_display,
+        ));
 
-    if !depth_zero && meta.is_dir() {
-        let mut dir = tokio::fs::read_dir(&existing.canonical)
-            .await
-            .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Cannot read directory"))?;
-        while let Ok(Some(entry)) = dir.next_entry().await {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let child_path = entry.path();
-            match tokio::fs::canonicalize(&child_path).await {
-                Ok(canonical) if canonical.starts_with(&state.root) => {
-                    children.push((name, canonical));
+        if !depth_zero && meta.is_dir() {
+            for entry in std::fs::read_dir(&existing.canonical)? {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !name.starts_with(STAGING_PREFIX) {
+                    children.push((name, entry));
                 }
-                // Skipped: escaping symlinks, dangling links, or unreadable entries.
-                _ => continue,
+            }
+            children.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, entry) in &children {
+                let Ok(mut child_meta) = entry.metadata() else {
+                    continue;
+                };
+                let mut child = entry.path();
+                if child_meta.is_symlink() {
+                    let Ok(resolved) = child.canonicalize() else {
+                        continue;
+                    };
+                    if !resolved.starts_with(&root) || crate::path::is_staging(&resolved) {
+                        continue;
+                    }
+                    let Ok(meta) = resolved.symlink_metadata() else {
+                        continue;
+                    };
+                    if meta.is_symlink() {
+                        continue;
+                    }
+                    child_meta = meta;
+                    child = resolved;
+                }
+                let mut child_segments = segments.clone();
+                child_segments.push(name.clone());
+                entries.push(prop_entry(&child_segments, &child, &child_meta, name));
             }
         }
-        children.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, canonical) in &children {
-            let Ok(child_meta) = tokio::fs::metadata(canonical).await else {
-                continue;
-            };
-            let mut child_segments = segments.clone();
-            child_segments.push(name.clone());
-            entries.push(prop_entry(&child_segments, canonical, &child_meta, name));
-        }
-    }
 
-    let xml_body = xml::propfind_xml(&entries);
+        Ok::<_, io::Error>(xml::propfind_xml(&entries))
+    })
+    .await
+    .map_err(|_| status_error(StatusCode::INTERNAL_SERVER_ERROR))?
+    .map_err(|err| map_io_error(&err))?;
     let mut response = Response::new(Body::from(xml_body));
     *response.status_mut() = StatusCode::MULTI_STATUS;
     response.headers_mut().insert(
@@ -236,6 +313,62 @@ pub(crate) async fn propfind(state: &ShareState, parts: Parts, body: Body) -> Ha
         HeaderValue::from_static("application/xml; charset=\"utf-8\""),
     );
     Ok(response)
+}
+
+pub(crate) async fn write_body(
+    file: &mut tokio::fs::File,
+    body: Body,
+    start: u64,
+    expected: Option<u64>,
+) -> Result<u64, Response> {
+    const ZERO_BLOCK: &[u8; 16384] = &[0; 16384];
+    let capacity = expected.unwrap_or(u64::MAX).min(STREAM_CHUNK_BYTES as u64) as usize;
+    let mut writer = BufWriter::with_capacity(capacity, file);
+    let mut written = 0u64;
+    let mut seek = start != 0;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| error(StatusCode::BAD_REQUEST, "Upload interrupted"))?;
+        if expected.is_some_and(|len| chunk.len() as u64 > len - written) {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "Upload exceeds declared length",
+            ));
+        }
+        for block in chunk.chunks(ZERO_BLOCK.len()) {
+            if (seek || block.len() >= 4096) && block == &ZERO_BLOCK[..block.len()] {
+                seek = true;
+            } else {
+                if seek {
+                    writer
+                        .seek(io::SeekFrom::Start(start + written))
+                        .await
+                        .map_err(|err| map_io_error(&err))?;
+                    seek = false;
+                }
+                writer
+                    .write_all(block)
+                    .await
+                    .map_err(|err| map_io_error(&err))?;
+            }
+            written += block.len() as u64;
+        }
+    }
+    if expected.is_some_and(|len| written != len) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "Upload shorter than declared length",
+        ));
+    }
+    writer.flush().await.map_err(|err| map_io_error(&err))?;
+    if seek {
+        writer
+            .into_inner()
+            .set_len(start + written)
+            .await
+            .map_err(|err| map_io_error(&err))?;
+    }
+    Ok(written)
 }
 
 pub(crate) async fn put(state: &ShareState, parts: Parts, body: Body) -> HandlerResult {
@@ -276,71 +409,7 @@ pub(crate) async fn put(state: &ShareState, parts: Parts, body: Body) -> Handler
         ),
     };
 
-    let parent = target_path
-        .parent()
-        .ok_or_else(|| error(StatusCode::FORBIDDEN, "Forbidden"))?;
-    let mut temp_path = None;
-    let mut temp_file = None;
-    for _ in 0..8 {
-        let candidate = parent.join(format!(".hayate-upload-{}", crate::random_hex(8)));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-            .await
-        {
-            Ok(file) => {
-                temp_path = Some(candidate);
-                temp_file = Some(file);
-                break;
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(map_io_error(&err)),
-        }
-    }
-    let (temp_path, mut temp_file) = match (temp_path, temp_file) {
-        (Some(path), Some(file)) => (path, file),
-        _ => {
-            return Err(error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not create temporary upload file",
-            ))
-        }
-    };
-
-    let mut stream = body.into_data_stream();
-    let mut write_result: Result<(), Response> = Ok(());
-    while let Some(chunk) = stream.next().await {
-        let chunk: Bytes = match chunk {
-            Ok(chunk) => chunk,
-            Err(_) => {
-                write_result = Err(error(
-                    StatusCode::BAD_REQUEST,
-                    "Failed to read request body",
-                ));
-                break;
-            }
-        };
-        if let Err(err) = temp_file.write_all(&chunk).await {
-            write_result = Err(map_io_error(&err));
-            break;
-        }
-    }
-    if write_result.is_ok() {
-        if let Err(err) = temp_file.flush().await {
-            write_result = Err(map_io_error(&err));
-        }
-    }
-    drop(temp_file);
-
-    if let Err(response) = write_result {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(response);
-    }
-    if let Err(err) = tokio::fs::rename(&temp_path, &target_path).await {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        return Err(map_io_error(&err));
-    }
+    crate::transfer::stream_body_to_file(target_path, body, &parts.headers, None).await?;
     let status = if overwritten {
         StatusCode::NO_CONTENT
     } else {
@@ -683,11 +752,19 @@ fn copy_entry_sync(
             Err(_) => continue,
         };
         let name = entry.file_name();
+        if name
+            .as_encoded_bytes()
+            .starts_with(STAGING_PREFIX.as_bytes())
+        {
+            continue;
+        }
         let child = canonical.join(&name);
         let child_target = match std::fs::symlink_metadata(&child) {
             Ok(child_meta) if child_meta.file_type().is_symlink() => {
                 match std::fs::canonicalize(&child) {
-                    Ok(target) if target.starts_with(root) => target,
+                    Ok(target) if target.starts_with(root) && !crate::path::is_staging(&target) => {
+                        target
+                    }
                     _ => return Err(CopyError::Escape),
                 }
             }

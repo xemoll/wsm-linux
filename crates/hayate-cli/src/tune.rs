@@ -7,7 +7,7 @@ use std::path::Path;
 
 use hayate_proto::VERSION;
 
-use super::{util, Ctx};
+use super::{diagnostics::parse_meminfo_kib, util, Ctx};
 
 const MODPROBE_CONF: &str = "/etc/modprobe.d/hayate-kvm.conf";
 const IGNORE_MSRS_PARAM: &str = "/sys/module/kvm/parameters/ignore_msrs";
@@ -20,21 +20,19 @@ fn read_trim(path: &str) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
-fn meminfo_kib(key: &str) -> u64 {
-    let Ok(text) = fs::read_to_string("/proc/meminfo") else {
-        return 0;
-    };
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix(key) {
-            let rest = rest.trim_start_matches(':').trim();
-            if let Some(num) = rest.split_whitespace().next() {
-                if let Ok(v) = num.parse::<u64>() {
-                    return v;
-                }
-            }
-        }
+fn pool_pages(mib: u64, page_kib: u64, total: u64, available_kib: u64) -> Result<u64> {
+    if page_kib != 2048 {
+        bail!("--hugepages requires a default hugepage size of 2 MiB");
     }
-    0
+    if mib == 0 || mib & 1 != 0 {
+        bail!("--hugepages must be a positive multiple of 2 MiB");
+    }
+    let pages = mib / 2;
+    let available_mib = available_kib / 1024;
+    if pages.saturating_sub(total) > available_mib.saturating_sub(4096) / 2 {
+        bail!("cannot grow the hugepage pool to {mib} MiB: {available_mib} MiB available, keeping 4096 MiB for Linux and other applications");
+    }
+    Ok(pages)
 }
 
 fn euid() -> u32 {
@@ -56,19 +54,17 @@ fn write_file(path: &str, content: &str, actions: &mut Vec<String>) -> Result<()
 pub fn run(ctx: &Ctx, apply: bool, hugepages: Option<u64>) -> Result<i32> {
     let uid = euid();
     let ignore_msrs = read_trim(IGNORE_MSRS_PARAM).unwrap_or_else(|| "N".to_string());
-    let hp_total = meminfo_kib("HugePages_Total");
-    let hp_free = meminfo_kib("HugePages_Free");
-    let hp_size = meminfo_kib("Hugepagesize").max(1);
+    let mut memory = parse_meminfo_kib(&fs::read_to_string("/proc/meminfo")?);
+    let hp_total = memory.get("HugePages_Total").copied().unwrap_or_default();
+    let hp_free = memory.get("HugePages_Free").copied().unwrap_or_default();
+    let hp_size = memory.get("Hugepagesize").copied().unwrap_or_default();
     let conf = read_trim(MODPROBE_CONF);
     let conf_present = Path::new(MODPROBE_CONF).is_file();
     let ignore_on = ignore_msrs.eq_ignore_ascii_case("Y") || ignore_msrs == "1";
 
     if !apply {
         if hugepages.is_some() {
-            bail!(
-                "--hugepages only has an effect together with --apply (run: sudo wsm-linux tune --apply --hugepages {})",
-                hugepages.unwrap_or(8192)
-            );
+            bail!("--hugepages requires --apply and changes the system-wide pool");
         }
         let v = json!({
             "applied": false,
@@ -104,15 +100,13 @@ pub fn run(ctx: &Ctx, apply: bool, hugepages: Option<u64>) -> Result<i32> {
             }
             println!(
                 "  hugepages             {hp_total} total / {hp_free} free x {hp_size} KiB ({:.1} GiB pool)",
-                (hp_total * hp_size) as f64 / (1024.0 * 1024.0)
+                hp_total as f64 * hp_size as f64 / (1024.0 * 1024.0)
             );
             println!();
-            println!("recommended (AMD hosts require ignore_msrs=1 for macOS):");
-            println!("  sudo wsm-linux tune --apply                 # ignore_msrs=1 + report_ignored_msrs=0");
-            println!("  sudo wsm-linux tune --apply --hugepages 8192  # also pre-allocate an 8 GiB hugepage pool");
-            if uid != 0 {
-                println!("  (current user is not root; --apply needs sudo)");
+            if !ignore_on {
+                println!("  sudo wsm-linux tune --apply  # enable ignore_msrs if needed for macOS");
             }
+            println!("  Hugepages are optional. Other apps cannot use reserved RAM.");
         }
         return Ok(if ignore_on { 0 } else { 1 });
     }
@@ -128,6 +122,12 @@ pub fn run(ctx: &Ctx, apply: bool, hugepages: Option<u64>) -> Result<i32> {
         );
     }
 
+    let pool = hugepages
+        .map(|mib| {
+            let available = memory.get("MemAvailable").copied().unwrap_or_default();
+            pool_pages(mib, hp_size, hp_total, available).map(|pages| (mib, pages))
+        })
+        .transpose()?;
     let mut actions: Vec<String> = Vec::new();
     // 1. Modprobe configuration (persistent across reboots).
     let wanted_conf = "options kvm ignore_msrs=1 report_ignored_msrs=0\n";
@@ -164,18 +164,15 @@ pub fn run(ctx: &Ctx, apply: bool, hugepages: Option<u64>) -> Result<i32> {
 
     // 3. Optional hugepage pool.
     let mut hp_note: Option<String> = None;
-    if let Some(mib) = hugepages {
-        let page_kib = hp_size; // from /proc/meminfo Hugepagesize
-        let pages = ((mib * 1024) / page_kib).max(1);
-        match fs::write(NR_HUGEPAGES, format!("{pages}\n")) {
-            Ok(()) => actions.push(format!(
-                "requested {pages} hugepages of {page_kib} KiB ({mib} MiB) via {NR_HUGEPAGES}"
-            )),
-            Err(e) => actions.push(format!("could not write {NR_HUGEPAGES}: {e}")),
-        }
+    if let Some((mib, pages)) = pool {
+        fs::write(NR_HUGEPAGES, format!("{pages}\n"))
+            .with_context(|| format!("cannot write {NR_HUGEPAGES}"))?;
+        actions.push(format!(
+            "requested {pages} hugepages of {hp_size} KiB ({mib} MiB) via {NR_HUGEPAGES}"
+        ));
         write_file(
             HUGEPAGES_SYSCTL,
-            &format!("# Hayate: {mib} MiB hugepage pool ({pages} x {page_kib} KiB) for macOS guest RAM\nvm.nr_hugepages = {pages}\n"),
+            &format!("vm.nr_hugepages = {pages}\n"),
             &mut actions,
         )?;
         write_file(
@@ -200,7 +197,8 @@ pub fn run(ctx: &Ctx, apply: bool, hugepages: Option<u64>) -> Result<i32> {
                 );
             }
         }
-        let now_total = meminfo_kib("HugePages_Total");
+        memory = parse_meminfo_kib(&fs::read_to_string("/proc/meminfo")?);
+        let now_total = memory.get("HugePages_Total").copied().unwrap_or_default();
         if now_total < pages {
             let note = format!(
                 "only {now_total} of {pages} hugepages are allocated now; memory may be fragmented — reboot or free RAM and re-run"
@@ -217,8 +215,8 @@ pub fn run(ctx: &Ctx, apply: bool, hugepages: Option<u64>) -> Result<i32> {
         "ignore_msrs": if live_ok { "Y" } else { &ignore_msrs },
         "ignore_msrs_ok": live_ok,
         "modprobe_conf": MODPROBE_CONF,
-        "hugepages_total": meminfo_kib("HugePages_Total"),
-        "hugepages_free": meminfo_kib("HugePages_Free"),
+        "hugepages_total": memory.get("HugePages_Total").copied().unwrap_or_default(),
+        "hugepages_free": memory.get("HugePages_Free").copied().unwrap_or_default(),
         "hugepages_size_kib": hp_size,
         "hugepages_note": hp_note,
         "actions": actions,
@@ -235,4 +233,21 @@ pub fn run(ctx: &Ctx, apply: bool, hugepages: Option<u64>) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pool_pages;
+
+    #[test]
+    fn pool_growth_leaves_memory_for_running_apps() {
+        let available = 6144 * 1024;
+        assert_eq!(pool_pages(8192, 2048, 3072, available).unwrap(), 4096);
+        assert!(pool_pages(8192, 2048, 3071, available).is_err());
+        assert_eq!(pool_pages(4096, 2048, 4096, 0).unwrap(), 2048);
+        assert!(pool_pages(8192, 1048576, 0, u64::MAX).is_err());
+        for invalid in [0, 1, 4097, u64::MAX - 1, u64::MAX] {
+            assert!(pool_pages(invalid, 2048, 0, u64::MAX).is_err());
+        }
+    }
 }

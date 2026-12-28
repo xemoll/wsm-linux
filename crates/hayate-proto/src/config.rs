@@ -316,13 +316,13 @@ keymap = ""
 # Pointer mode: "tablet" (absolute pointer + scroll wheel via usb-tablet; default), "mouse" (relative), or "both".
 # Avoid "both": QEMU makes the relative usb-mouse current and the pointer drifts.
 mouse = "tablet"
-# Hugepages: -1 auto (use when a pool is available), 0 off, 1 require.
+# Hugepages: -1 auto, 0 off, 1 prefer (falls back to RAM if unavailable).
 hugepages = -1
-# Disk cache: "auto", "none" (fastest, safest for qcow2), "writeback", "unsafe".
+# Disk cache: "auto" uses "writeback". "none" requires direct I/O. Avoid "unsafe".
 cache = "auto"
-# Async I/O backend: "auto", "io_uring" or "threads".
+# Async I/O: "auto" tests io_uring on SSD/NVMe and otherwise uses threads.
 aio = "auto"
-# macOS disk bus: "sata" (works everywhere), "nvme" (native IONVMeFamily, faster) or "virtio".
+# Guest disk bus: "sata" (default), "nvme" or "virtio". Independent of the host drive.
 disk_bus = "sata"
 # CPU model presented to macOS: "macos" (Skylake-Client mask) or "host" (experimental).
 cpu_model = "macos"

@@ -43,22 +43,22 @@ QEMU process via `/proc/<pid>`. It produces a structured report with:
 - hugepage free and total counts (2 MiB and 1 GiB),
 - QEMU RSS, virtual size and thread count (when a PID is known).
 
-The planned memory flags include `-mem-prealloc` and hugepage-backed memory
-only when the host actually has a free hugepage pool. `wsm-linux memory` prints
-the current picture; `wsm-linux optimize` combines it with the latency report.
-
-From the TUI, `engine::memopt(None)` feeds the header's host summary every
-five seconds. Sampling at five seconds instead of every frame keeps the
-probe cheap: reading `/proc/meminfo` and KSM sysfs is fast but not free, and
-the dashboard only needs coarse host trends.
+Automatic sizing checks MemAvailable and cgroup v2 limits, including ancestor
+`memory.max` and `memory.high` headroom. The host reserve is 2–4 GiB plus
+1 GiB if memory PSI `some avg10` reaches 1%. Explicit sizes and preallocated
+hugepages keep a minimum of 2 GiB for Linux. The hugepage backend uses at most
+two preallocation threads and needs a writable pool of unreserved 2 MiB pages.
+The supervisor checks headroom again at launch, without resizing a running VM.
 
 ## 4. Engine: scheduler and affinity
 
 The scheduler and planner count physical cores in the process affinity mask.
 Automatic planning leaves one core out of the vCPU set on 4–7 cores and two
 on 8 or more. `shizuku` caps automatic sizing at two vCPUs. Without SMT,
-`hayate` keeps at least one core out when possible. An explicit `--cpus`
-can use all available cores. This does not isolate cores from host processes.
+`hayate` keeps at least one core out when possible. With CPU PSI `some avg10`
+at or above 20%, automatic plans with at least four vCPUs drop one more.
+An explicit `--cpus` can use all available cores within the cgroup CPU quota.
+This does not isolate cores from host processes.
 
 The supervisor intersects saved affinity masks with the current allowed CPUs.
 It stops scanning threads once all requested vCPUs are pinned in vCPU-only
@@ -74,14 +74,22 @@ metadata (`name`, `profile`, `vcpus`, `memory_mib`, `ssh_port`, `disk_bus`,
 final `argv` array. Profiles (`kaze`, `hayate`, `shizuku`) trade off CPU
 features, display defaults, and tuning for different priorities.
 
+The host storage probe follows the image path, not the guest controller or
+the user's home directory. It resolves partitions, device-mapper slaves
+and single-device Btrfs. Automatic I/O uses writeback and threads unless
+the image is on SSD/NVMe and a read-only block probe confirms `io_uring`
+with the system QEMU. The supervisor can fall back to threads at launch
+without rewriting the plan. SATA exposes `rotation_rate=1` on solid-state
+storage. For VirtIO, `shizuku` disables busy polling on the I/O thread.
+
 `hayate-proto::plan_report` turns a stored plan back into operator-facing
 facts:
 
 - `PlanFeatures::from_plan` reads both metadata and argv, so older plans
   without newer metadata fields are still understood.
 - `hints()` explains risks and opportunities with stable codes:
-  `no-kvm`, `no-avx2`, `no-tlb-flush`, `hugepages`, `cache-unsafe`,
-  `aio-io-uring`, `hostfwd-exposed`, `no-hostfwd`, `audio-profile`,
+  `no-kvm`, `no-avx2`, `hugepages`, `cache-unsafe`,
+  `hostfwd-exposed`, `no-hostfwd`, `audio-profile`,
   `no-qmp`, `no-serial-log`.
 - `diff_plans()` lists field changes between two plans and summarizes argv
   length differences.
@@ -191,8 +199,9 @@ interrupts the wait immediately.
   `probe_host()` call; `hayate-proto::engine::snapshot()` consumes it with
   an automatic fallback to separate `probe` + `latency` calls, and is used
   by `wsm-linux report` and `wsm-linux optimize`.
-- One background worker runs `latency` and `memopt` in sequence every five
-  seconds. The next batch cannot start until the previous one finishes.
+- One background worker runs `latency --dashboard` about every five seconds.
+  This supplies latency and memory from one process without invoking QEMU.
+  The next batch cannot start until the previous one finishes.
 - The Rust CLI talks to the daemon over a Unix socket with newline-delimited
   JSON (`hayate-proto::rpc`), using timeouts and ping checks to avoid
   hanging on a stale daemon.

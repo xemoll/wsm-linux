@@ -18,12 +18,13 @@ void usage() {
         "\n"
         "Usage:\n"
         "  hayate-engine probe\n"
+        "  hayate-engine storage PATH\n"
         "  hayate-engine snapshot\n"
         "  hayate-engine plan [options]\n"
         "  hayate-engine run --plan PLAN.json [--state FILE] [--events FILE] [--affinity auto|off]\n"
         "  hayate-engine qmp --socket PATH <status|ping|pause|resume|quit|powerdown|reset|balloon|set-balloon|block|cpus|screendump|send-key|hmp|execute>\n"
         "  hayate-engine memopt [--pid N]\n"
-        "  hayate-engine latency\n"
+        "  hayate-engine latency [--dashboard]\n"
         "  hayate-engine rebalance --pid N [--dry-run]\n"
         "  hayate-engine bench [--iterations N]\n"
         "  hayate-engine version\n"
@@ -47,6 +48,12 @@ int main(int argc, char** argv) {
     }
     std::string cmd = argv[1];
     try {
+        if (cmd == "storage" && argc == 3) {
+            hayate::JsonWriter writer;
+            hayate::probe_storage(argv[2]).write_json(writer);
+            std::printf("%s\n", writer.str().c_str());
+            return 0;
+        }
         if (cmd == "probe") {
             hayate::Host h = hayate::probe_host();
             std::printf("%s\n", hayate::host_to_json(h).c_str());
@@ -69,7 +76,7 @@ int main(int argc, char** argv) {
         }
         if (cmd == "plan") {
             hayate::Args a = hayate::parse_args(argc, argv, 2);
-            hayate::Host h = hayate::probe_host();
+            hayate::Host h = hayate::probe_host(hayate::ProbeScope::Planning);
             hayate::PlanSpec spec = hayate::spec_from_args(a);
             hayate::Plan plan = hayate::build_plan(h, spec);
             std::printf("%s\n", hayate::plan_to_json(plan).c_str());

@@ -300,6 +300,14 @@ fn placement_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+fn local_viewer(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
 pub(crate) fn find_vnc_viewer() -> Option<(&'static str, PathBuf)> {
     ["vncviewer", "wlvncc", "gvncviewer", "remmina", "krdc"]
         .into_iter()
@@ -406,9 +414,11 @@ pub fn cmd_view(
             cmd.arg(format!("vnc://{endpoint}"));
         }
         "vncviewer" => {
+            if local_viewer(&host) {
+                cmd.arg("-PreferredEncoding=Raw")
+                    .arg("-PointerEventInterval=4");
+            }
             cmd.arg("-Shared")
-                .arg("-PreferredEncoding=Raw")
-                .arg("-PointerEventInterval=4")
                 .arg(format!("-geometry={size}"))
                 .arg(format!("-DesktopSize={size}"))
                 .arg("-RemoteResize=1");
@@ -506,6 +516,12 @@ mod tests {
 
     #[test]
     fn vnc_endpoint_parsing() {
+        for host in ["127.0.0.1", "127.1.2.3", "localhost", "[::1]"] {
+            assert!(local_viewer(host));
+        }
+        for host in ["127.0.0.1.example", "192.168.0.4", "[2001:db8::1]"] {
+            assert!(!local_viewer(host));
+        }
         assert_eq!(
             parse_vnc_endpoint("127.0.0.1:0"),
             Some(("127.0.0.1".into(), 5900))

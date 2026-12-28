@@ -60,8 +60,14 @@ impl HostSnapshot {
                 .pointer("/ksm/running")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            snap.hugepages_free = mem.pointer("/hugepages/2m_free").and_then(|v| v.as_u64());
-            snap.hugepages_total = mem.pointer("/hugepages/2m_total").and_then(|v| v.as_u64());
+            snap.hugepages_free = mem
+                .pointer("/hugepages/2m_free")
+                .or_else(|| mem.pointer("/memory/hugepages_2m_free"))
+                .and_then(Value::as_u64);
+            snap.hugepages_total = mem
+                .pointer("/hugepages/2m_total")
+                .or_else(|| mem.pointer("/memory/hugepages_2m_total"))
+                .and_then(Value::as_u64);
         }
         snap
     }
@@ -139,7 +145,13 @@ pub fn count_transfer_files(data_dir: &Path) -> usize {
     fs::read_dir(data_dir.join("transfer"))
         .map(|rd| {
             rd.flatten()
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+                .filter(|entry| {
+                    !entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(b".wsm.part-")
+                        && entry.file_type().is_ok_and(|kind| kind.is_file())
+                })
                 .count()
         })
         .unwrap_or(0)
@@ -151,7 +163,13 @@ pub fn host_snapshot(data_dir: &Path) -> HostSnapshot {
 }
 
 pub(crate) fn host_snapshot_with_count(files: usize) -> HostSnapshot {
-    let latency = engine::latency().ok();
+    let latency = engine::dashboard().ok();
+    if let Some(snapshot) = latency
+        .as_ref()
+        .filter(|report| report["memory"].is_object())
+    {
+        return HostSnapshot::from_values(Some(snapshot), Some(snapshot), files);
+    }
     let memopt = engine::memopt(None).ok();
     HostSnapshot::from_values(latency.as_ref(), memopt.as_ref(), files)
 }
@@ -460,7 +478,7 @@ impl ShareWatch {
             | libc::IN_CREATE
             | libc::IN_DELETE
             | libc::IN_MOVE
-            | libc::IN_MODIFY
+            | libc::IN_CLOSE_WRITE
             | libc::IN_ATTRIB
             | libc::IN_DELETE_SELF
             | libc::IN_MOVE_SELF;
@@ -484,15 +502,18 @@ pub fn list_share_files(data_dir: &Path) -> Vec<ShareFile> {
         return files;
     };
     for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.starts_with(".wsm.part-") {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else {
             continue;
         };
         if !meta.is_file() {
             continue;
         }
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
         files.push(ShareFile {
             name,
             size: meta.len(),
@@ -823,6 +844,8 @@ mod tests {
         fs::create_dir_all(root.join("transfer/subdir")).unwrap();
         fs::write(root.join("transfer/b.txt"), b"12345").unwrap();
         fs::write(root.join("transfer/a.txt"), b"12").unwrap();
+        let staging = root.join("transfer/.wsm.part-0123456789abcdef0123456789abcdef");
+        let mut upload = fs::File::create(&staging).unwrap();
         let files = list_share_files(&root);
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].name, "a.txt");
@@ -830,7 +853,13 @@ mod tests {
         assert_eq!(files[1].name, "b.txt");
         assert_eq!(count_transfer_files(&root), 2);
         if let Some(mut watch) = ShareWatch::new(&root) {
+            std::io::Write::write_all(&mut upload, b"partial").unwrap();
             assert!(watch.unchanged());
+            drop(upload);
+            fs::rename(staging, root.join("transfer/app.zip")).unwrap();
+            assert!(!watch.unchanged());
+            assert_eq!(count_transfer_files(&root), 3);
+            let mut watch = ShareWatch::new(&root).unwrap();
             fs::rename(root.join("transfer"), root.join("previous")).unwrap();
             assert!(!watch.unchanged());
             assert!(ShareWatch::new(&root).is_none());
@@ -952,6 +981,12 @@ mod tests {
         assert!(line.contains("RAM 8/16 GiB"));
         assert!(line.contains("KSM on"));
         assert!(line.contains("HP 512/1024"));
+        let legacy = json!({"memory": {"hugepages_2m_free": 125, "hugepages_2m_total": 250}});
+        let old = HostSnapshot::from_values(None, Some(&legacy), 0);
+        assert_eq!(
+            (old.hugepages_free, old.hugepages_total),
+            (Some(125), Some(250))
+        );
         assert!(line.contains("3 files"));
         let sample = snap.to_sample().expect("sample with memory numbers");
         assert_eq!(sample.available_gib, 8.0);

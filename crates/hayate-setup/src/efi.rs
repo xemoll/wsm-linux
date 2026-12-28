@@ -1,7 +1,7 @@
 //! Build an OpenCore boot disk: a FAT32 EFI System Partition containing an EFI
 //! folder, optionally converted to qcow2 with `qemu-img`.
 
-use crate::http::find_tool;
+use crate::http::{find_tool, PendingFile};
 use anyhow::{bail, Context, Result};
 use fatfs::{format_volume, FileSystem, FormatVolumeOptions, FsOptions};
 use std::fs::{File, OpenOptions};
@@ -25,7 +25,9 @@ fn copy_file_to_fat(
         .with_context(|| format!("cannot create {name} on FAT image"))?;
     std::io::copy(&mut input, &mut output)
         .with_context(|| format!("cannot copy {}", src.display()))?;
-    output.flush().ok();
+    output
+        .flush()
+        .with_context(|| format!("cannot flush {name} on FAT image"))?;
     *count += 1;
     Ok(())
 }
@@ -74,11 +76,11 @@ fn copy_dir_to_fat(src: &Path, dst: &fatfs::Dir<'_, File>, count: &mut usize) ->
 /// Resolve the EFI tree layout. Accepts either a directory containing `EFI/`
 /// (e.g. an extracted OpenCore release) or a directory that *is* the EFI
 /// folder (contains `OC/` and/or `BOOT/`).
-fn resolve_efi_root(dir: &Path) -> Result<(PathBuf, bool)> {
+fn resolve_efi_root(dir: &Path) -> Result<PathBuf> {
     if dir.join("EFI").is_dir() {
-        Ok((dir.join("EFI"), true))
+        Ok(dir.join("EFI"))
     } else if dir.join("OC").is_dir() || dir.join("BOOT").is_dir() {
-        Ok((dir.to_path_buf(), false))
+        Ok(dir.to_path_buf())
     } else {
         bail!(
             "{} does not look like an OpenCore EFI tree (expected EFI/ or OC/ inside)",
@@ -96,7 +98,7 @@ pub fn build_esp_raw(efi_dir: &Path, raw_out: &Path) -> Result<usize> {
     if !efi_dir.is_dir() {
         bail!("{} is not a directory", efi_dir.display());
     }
-    let (root, has_efi_prefix) = resolve_efi_root(&efi_dir)?;
+    let root = resolve_efi_root(&efi_dir)?;
     if !root.join("OC").is_dir() && !root.join("BOOT").is_dir() {
         bail!(
             "EFI tree in {} has neither OC/ nor BOOT/",
@@ -106,13 +108,11 @@ pub fn build_esp_raw(efi_dir: &Path, raw_out: &Path) -> Result<usize> {
     if let Some(parent) = raw_out.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let _ = std::fs::remove_file(raw_out);
+    let pending = PendingFile::new(raw_out)?;
     let disk = OpenOptions::new()
-        .create(true)
-        .truncate(true)
         .read(true)
         .write(true)
-        .open(raw_out)
+        .open(&pending.0)
         .with_context(|| format!("cannot create {}", raw_out.display()))?;
     disk.set_len(ESP_SIZE_BYTES)?;
     let total_sectors = (ESP_SIZE_BYTES / 512) as u32;
@@ -124,20 +124,15 @@ pub fn build_esp_raw(efi_dir: &Path, raw_out: &Path) -> Result<usize> {
         .volume_label(*b"HAYATE ESP ");
     format_volume(&disk, opts).context("failed to format FAT32 image")?;
     drop(disk);
-    let file = File::options().read(true).write(true).open(raw_out)?;
+    let file = File::options().read(true).write(true).open(&pending.0)?;
     let fs = FileSystem::new(file, FsOptions::new()).context("failed to open FAT32 image")?;
     let root_dir = fs.root_dir();
     let efi = root_dir
         .create_dir("EFI")
         .context("cannot create EFI directory on FAT image")?;
     let mut count = 0usize;
-    if has_efi_prefix {
-        copy_dir_to_fat(&root, &efi, &mut count)?;
-    } else {
-        copy_dir_to_fat(&efi_dir, &efi, &mut count)?;
-    }
-    // Verify the ESP contains the mandatory OpenCore loader when OC is present.
-    if !root.join("EFI/BOOT/BOOTx64.efi").is_file() && !root.join("EFI/OC/OpenCore.efi").is_file() {
+    copy_dir_to_fat(&root, &efi, &mut count)?;
+    if !root.join("BOOT/BOOTx64.efi").is_file() && !root.join("OC/OpenCore.efi").is_file() {
         eprintln!("warning: EFI image has neither EFI/BOOT/BOOTx64.efi nor EFI/OC/OpenCore.efi");
     }
     drop(efi);
@@ -146,6 +141,7 @@ pub fn build_esp_raw(efi_dir: &Path, raw_out: &Path) -> Result<usize> {
     if count == 0 {
         bail!("no files were copied into the EFI image");
     }
+    std::fs::rename(&pending.0, raw_out)?;
     Ok(count)
 }
 
@@ -162,26 +158,21 @@ fn qemu_img() -> Result<PathBuf> {
 /// Run `qemu-img convert -f raw -O qcow2 raw out`.
 pub fn qemu_img_convert_raw_to_qcow2(raw: &Path, qcow2: &Path) -> Result<()> {
     let exe = qemu_img()?;
-    let tmp = qcow2.with_extension("qcow2.tmp");
-    let _ = std::fs::remove_file(&tmp);
+    let pending = PendingFile::new(qcow2)?;
     let out = Command::new(&exe)
-        .arg("convert")
-        .arg("-f")
-        .arg("raw")
-        .arg("-O")
-        .arg("qcow2")
+        .env_remove("WSM_OSK")
+        .args(["convert", "-m", "2", "-f", "raw", "-O", "qcow2"])
         .arg(raw)
-        .arg(&tmp)
+        .arg(&pending.0)
         .output()
         .with_context(|| format!("failed to run {}", exe.display()))?;
     if !out.status.success() {
-        let _ = std::fs::remove_file(&tmp);
         bail!(
             "qemu-img convert failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    std::fs::rename(&tmp, qcow2)
+    std::fs::rename(&pending.0, qcow2)
         .with_context(|| format!("cannot move {} into place", qcow2.display()))?;
     Ok(())
 }
@@ -191,13 +182,9 @@ pub fn build_opencore_qcow2(efi_dir: &Path, out_qcow2: &Path) -> Result<()> {
     if let Some(parent) = out_qcow2.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let raw = out_qcow2.with_extension("raw.tmp");
-    let res = (|| -> Result<()> {
-        build_esp_raw(efi_dir, &raw)?;
-        qemu_img_convert_raw_to_qcow2(&raw, out_qcow2)
-    })();
-    let _ = std::fs::remove_file(&raw);
-    res
+    let raw = PendingFile::new(out_qcow2)?;
+    build_esp_raw(efi_dir, &raw.0)?;
+    qemu_img_convert_raw_to_qcow2(&raw.0, out_qcow2)
 }
 
 /// Read back the file list from a FAT32 image (used by tests and diagnostics).
@@ -254,6 +241,20 @@ mod tests {
         ));
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn failed_efi_copy_preserves_existing_image() {
+        let dir = tmp("esp-failed");
+        let src = dir.join("source");
+        std::fs::create_dir_all(src.join("OC")).unwrap();
+        std::fs::write(src.join("OC/bad:name"), b"invalid").unwrap();
+        let raw = dir.join("opencore.raw");
+        std::fs::write(&raw, b"original").unwrap();
+        assert!(build_esp_raw(&src, &raw).is_err());
+        assert_eq!(std::fs::read(&raw).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

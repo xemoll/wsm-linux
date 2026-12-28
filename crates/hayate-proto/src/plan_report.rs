@@ -79,6 +79,7 @@ impl PlanFeatures {
             mouse: s("mouse"),
             keymap: s("keymap"),
             audio: plan.get("audio").and_then(|v| v.as_bool()).unwrap_or(false),
+            hugepages: plan["memory_backend"]["hugepages"] == true,
             ..Default::default()
         };
         let argv = argv_strings(plan);
@@ -87,17 +88,28 @@ impl PlanFeatures {
             match arg.as_str() {
                 "-enable-kvm" | "-accel" => f.kvm |= arg == "-enable-kvm" || next.contains("kvm"),
                 "-cpu" => {
-                    f.avx2 |=
-                        next.contains("avx2") || next.contains("Skylake") || next.contains("host");
-                    f.hv_tlb |= next.contains("hv-tlbflush") || next.contains("Skylake");
+                    f.avx2 = next.starts_with("Skylake");
+                    for field in next.split(',') {
+                        match field {
+                            "+avx2" | "avx2=on" => f.avx2 = true,
+                            "-avx2" | "avx2=off" => f.avx2 = false,
+                            "+hv-tlbflush" | "hv-tlbflush=on" => f.hv_tlb = true,
+                            "-hv-tlbflush" | "hv-tlbflush=off" => f.hv_tlb = false,
+                            _ => {}
+                        }
+                    }
                 }
                 "-mem-prealloc" => f.mem_prealloc = true,
-                "-object" => f.balloon |= next.contains("balloon"),
+                "-object" => {
+                    f.balloon |= next.contains("balloon");
+                    f.mem_prealloc |= next.starts_with("memory-backend-")
+                        && next.split(',').any(|field| field == "prealloc=on");
+                }
                 "-device" => {
                     if next.contains("virtio-balloon") {
                         f.balloon = true;
                     }
-                    if next.contains("qemu-xhci") {
+                    if next.split(',').next() == Some("usb-kbd") {
                         f.usb_kbd = true;
                     }
                     if next.contains("virtio-rng") {
@@ -221,25 +233,16 @@ pub fn hints(f: &PlanFeatures) -> Vec<Hint> {
         out.push(Hint {
             level: HintLevel::Advice,
             code: "no-avx2",
-            message: "CPU model does not advertise AVX2; macOS 13+ and GPU helpers are much slower"
-                .into(),
-        });
-    }
-    if !f.hv_tlb {
-        out.push(Hint {
-            level: HintLevel::Info,
-            code: "no-tlb-flush",
-            message: "Consider hv-tlbflush/hv-ipi flags to reduce VM exits".into(),
+            message:
+                "AVX2 is not confirmed by this plan; check host CPU support with wsm-linux doctor"
+                    .into(),
         });
     }
     if !f.hugepages && f.memory_mib >= 4096 {
         out.push(Hint {
-            level: HintLevel::Advice,
+            level: HintLevel::Info,
             code: "hugepages",
-            message: format!(
-                "{} MiB guest: enable 2 MiB hugepages (memopt) to cut TLB misses",
-                f.memory_mib
-            ),
+            message: "regular RAM: check existing hugepages with wsm-linux memory; reserving new pages leaves less RAM for other apps".into(),
         });
     }
     if f.cache == "unsafe" {
@@ -248,13 +251,6 @@ pub fn hints(f: &PlanFeatures) -> Vec<Hint> {
             code: "cache-unsafe",
             message: "disk cache=unsafe risks corruption on host crash; prefer writeback/none"
                 .into(),
-        });
-    }
-    if f.cache == "none" && (f.aio.is_empty() || f.aio == "threads") && f.disk_bus == "virtio" {
-        out.push(Hint {
-            level: HintLevel::Advice,
-            code: "aio-io-uring",
-            message: "cache=none works best with aio=io_uring on modern Linux kernels".into(),
         });
     }
     if f.net_hostfwd_external {
@@ -276,8 +272,7 @@ pub fn hints(f: &PlanFeatures) -> Vec<Hint> {
         out.push(Hint {
             level: HintLevel::Info,
             code: "audio-profile",
-            message: "kaze profile targets low latency; keep audio device virtio when available"
-                .into(),
+            message: "if you do not need sound, use --audio-off when creating the plan".into(),
         });
     }
     if !f.qmp_socket {
@@ -405,6 +400,7 @@ mod tests {
                 "-m", "8192",
                 "-device", "virtio-balloon-pci",
                 "-device", "qemu-xhci,id=xhci",
+                "-device", "usb-kbd,bus=xhci.0",
                 "-device", "virtio-rng-pci",
                 "-netdev", "user,hostfwd=tcp:127.0.0.1:2222-:22",
                 "-qmp", "unix:qmp.sock,server,nowait",
@@ -432,6 +428,18 @@ mod tests {
         assert!(f.headline().contains("hayate"));
         assert!(!f.is_empty());
         assert!(PlanFeatures::from_plan(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn reads_effective_cpu_and_memory_flags() {
+        let features = PlanFeatures::from_plan(&json!({
+            "memory_backend": {"kind":"hugepages", "hugepages":true},
+            "argv": ["-cpu", "Skylake-Client,-avx2,-hv-tlbflush",
+                     "-object", "memory-backend-file,id=ram,prealloc=on",
+                     "-device", "qemu-xhci,id=xhci"]
+        }));
+        assert!(!features.avx2 && !features.hv_tlb && !features.usb_kbd);
+        assert!(features.hugepages && features.mem_prealloc);
     }
 
     #[test]

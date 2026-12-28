@@ -37,14 +37,14 @@ wsm-linux разделён на «горячий» C++23 движок и Rust-в
    `probe.cpp` кэширует версию QEMU между запусками (`cache.cpp`, fingerprint бинаря в `$XDG_CACHE_HOME/hayate/qemu-version.json`) и запускает `qemu --version` напрямую через `run_capture_line()` (fork/execvp, таймаут, без shell). Команда `hayate-engine snapshot` отдаёт `{host, latency}` за один `probe_host()`, а `hayate-proto::engine::snapshot()` использует её в `report`/`optimize` с откатом на отдельные `probe`+`latency` для старых движков.
 4. CLI атомарно пишет `vms/<name>/plan.json`.
 5. CLI передаёт движку открытую блокировку через stdin (`run --locked-stdin`). Движок сверяет устройство и inode с файлом блокировки и удерживает её до выхода. QEMU получает `/dev/null` на stdin. В обычном режиме CLI ждёт завершения движка.
-   В режиме `--detach` движок создаёт отдельную сессию (`setsid`), stdout/stderr идут в `runner.log`. CLI ждёт до 6 секунд: статус должен быть `running`, PID движка — совпадать с запущенным процессом, а аргументы движка и QEMU — соответствовать ВМ. Это не проверка готовности macOS или SSH.
+   В режиме `--detach` движок создаёт отдельную сессию (`setsid`), stdout/stderr идут в `runner.log`. CLI ждёт до 20 секунд: статус должен быть `running`, PID движка — совпадать с запущенным процессом, а аргументы движка и QEMU — соответствовать ВМ. Движок подтверждает готовность через QMP (`qmp_capabilities` и `query-status`). Это не проверка готовности macOS или SSH.
 
 ## Супервизор (`engine/src/runner.cpp`)
 
-- Запускает QEMU с `argv` из плана (stdin = `/dev/null`, stderr → `qemu.log` при наличии).
+- Сверяет память, основной диск и сокет QMP с планом. Если текущий QEMU не подтвердил `io_uring`, использует `aio=threads` без перезаписи плана. Запускает QEMU (stdin = `/dev/null`, stderr → `qemu.log`).
 - Устанавливает обработчики SIGINT/SIGTERM/SIGHUP; сигнал записывается в `events.jsonl` (`{"event":"signal","signal":15}`), QEMU получает SIGTERM, по таймауту — SIGKILL.
-- Периодически сканирует `/proc/<qemu_pid>/task/*/{comm,status}`, ищет потоки `CPU n/KVM` и iothread-потоки и применяет `sched_setaffinity` по правилу из плана; изменения пишутся событиями `affinity`.
-- Пишет `vm-state.json` (PID движка/QEMU, статус `running` → `stopped`/`crashed`, время старта/остановки, exit code/сигнал, `argv`, `qmp`, `vnc`, `ssh_port`, `vcpus`, `memory_mib`, `cpu_arg`).
+- Ищет в `/proc/<qemu_pid>/task/*/comm` потоки vCPU и I/O, применяет `sched_setaffinity` по плану и пишет события `affinity`. В режиме `vcpu` завершает сканирование после привязки всех запрошенных vCPU.
+- Пишет `vm-state.json` (PID движка/QEMU, статус `starting` → `running` → `stopped`/`crashed`, время старта/остановки, exit code/сигнал, `argv`, `qmp`, `vnc`, `ssh_port`, `vcpus`, `memory_mib`, `cpu_arg`).
 - `hayate_proto::state::summarize_vm` вычисляет эффективный статус: `running`, `starting`, `stopped`, `crashed`, `stale` (PID в state мёртв, но статус был running), `unknown`; plan-only VM без state показываются как `stopped` (`stored_status: "unstarted"`).
 
 ## Rust-крейты

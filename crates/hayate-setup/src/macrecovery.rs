@@ -12,7 +12,8 @@ use num_bigint::BigUint;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub const RECOVERY_HOST: &str = "osrecovery.apple.com";
@@ -462,8 +463,16 @@ pub fn verify_image(
     cl: &ChunkList,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<u64> {
-    let mut f = File::open(image_path)
+    let file = File::open(image_path)
         .with_context(|| format!("cannot open recovery image {}", image_path.display()))?;
+    verify_chunks(&file, cl, progress)
+}
+
+fn verify_chunks(
+    mut file: &File,
+    cl: &ChunkList,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<u64> {
     let mut buf = vec![0u8; 1024 * 1024];
     let mut total: u64 = 0;
     let total_chunks = cl.chunks.len();
@@ -472,7 +481,7 @@ pub fn verify_image(
         let mut hasher = Sha256::new();
         while remaining > 0 {
             let want = remaining.min(buf.len());
-            if let Err(e) = f.read_exact(&mut buf[..want]) {
+            if let Err(e) = file.read_exact(&mut buf[..want]) {
                 if e.kind() == std::io::ErrorKind::UnexpectedEof {
                     bail!(
                         "recovery image is truncated in chunk {} (expected {} bytes, missing {})",
@@ -495,14 +504,14 @@ pub fn verify_image(
         progress(i + 1, total_chunks);
     }
     let mut extra = [0u8; 1];
-    if f.read(&mut extra)? != 0 {
+    if file.read(&mut extra)? != 0 {
         bail!("recovery image is larger than its chunklist describes");
     }
     Ok(total)
 }
 
 fn prepare_partial(path: &Path, chunks: &ChunkList) -> Result<(File, u64)> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let file = File::options()
         .create(true)
         .truncate(false)
@@ -511,6 +520,8 @@ fn prepare_partial(path: &Path, chunks: &ChunkList) -> Result<(File, u64)> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    file.try_lock()
+        .context("another recovery download is already using the partial image")?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
         bail!(
@@ -518,11 +529,9 @@ fn prepare_partial(path: &Path, chunks: &ChunkList) -> Result<(File, u64)> {
             path.display()
         );
     }
-    file.try_lock()
-        .context("another recovery download is already using the partial image")?;
     let mut verified = 0;
     if meta.len() > 0 {
-        let result = verify_image(path, chunks, &mut |done, _| {
+        let result = verify_chunks(&file, chunks, &mut |done, _| {
             verified += u64::from(chunks.chunks[done - 1].size);
         });
         if let Err(error) = result {
@@ -597,11 +606,12 @@ pub fn download_recovery(
         ".wsm-recovery-{:x}.part",
         Sha256::digest(&signed_manifest)
     ));
-    let (file, offset) = prepare_partial(&image, &cl)?;
+    let (mut file, offset) = prepare_partial(&image, &cl)?;
+    let mut verified = file.metadata()?;
     if offset > 0 {
         progress(&format!("Reusing {offset} verified bytes of {expected}..."));
     }
-    if offset < expected {
+    let bytes = if offset < expected {
         download_asset(
             http,
             &info.image_link,
@@ -610,17 +620,33 @@ pub fn download_recovery(
             Some(expected),
         )
         .context("download interrupted; rerun setup recovery to resume from verified chunks")?;
-    }
-    let mut last_reported = 0usize;
-    let bytes = verify_image(&image, &cl, &mut |done, total| {
-        if done == total || done - last_reported >= total.div_ceil(20).max(1) {
-            last_reported = done;
-            progress(&format!("Verifying image chunk {done}/{total}..."));
-        }
-    })?;
+        file.rewind()?;
+        verified = file.metadata()?;
+        let mut last_reported = 0usize;
+        verify_chunks(&file, &cl, &mut |done, total| {
+            if done == total || done - last_reported >= total.div_ceil(20).max(1) {
+                last_reported = done;
+                progress(&format!("Verifying image chunk {done}/{total}..."));
+            }
+        })?
+    } else {
+        offset
+    };
     file.sync_all()?;
+    let current = std::fs::symlink_metadata(&image)?;
+    if current.dev() != verified.dev()
+        || current.ino() != verified.ino()
+        || current.nlink() != 1
+        || current.len() != expected
+        || current.ctime() != verified.ctime()
+        || current.ctime_nsec() != verified.ctime_nsec()
+    {
+        bail!("recovery image changed during verification; run setup recovery again");
+    }
+    File::open(&manifest.0)?.sync_all()?;
     std::fs::rename(&image, &dmg_path)?;
     std::fs::rename(&manifest.0, &chunklist_path)?;
+    File::open(dest_dir)?.sync_all()?;
     Ok(RecoveryDownload {
         product: info.product,
         dmg_path,
@@ -916,6 +942,7 @@ mod tests {
             ("goodFAIL", "good"),
             ("FAILdata", ""),
             ("gooddata", "gooddata"),
+            ("gooddataEXTRA", "gooddata"),
         ] {
             std::fs::write(&path, partial).unwrap();
             assert_eq!(prepare_partial(&path, &list).unwrap().1, valid.len() as u64);

@@ -6,11 +6,13 @@
 
 - KVM с аппаратной виртуализацией (SVM на AMD / VT-x на Intel), пользователь в группе `kvm`;
 - **QEMU ≥ 8.2.2** (`qemu-system-x86_64`), `qemu-img`, `dmg2img`, `openssh`, `curl`;
-- для 8 ГиБ гостевой памяти нужно 10 ГиБ доступной памяти на хосте, для 4 ГиБ (`shizuku`) — 6 ГиБ. Оставьте место под рост диска ВМ, Recovery и прошивки;
+- доступная ОЗУ для гостя и Linux. С автоматическим размером обычной памяти [резерв хоста](REFERENCE.md#профили) составляет 2–4 ГиБ, при нехватке памяти — ещё 1 ГиБ. Оставьте место на диске под рост образа, Recovery и прошивки;
 - для просмотра рабочего стола через VNC нужен клиент, например TigerVNC;
 - на AMD — `ignore_msrs=1` (см. шаг 1). Без него macOS на AMD обычно паниковала/перезагружалась на старте.
 
 [Готовый архив](../README.md) не требует сборки. Для [сборки из исходников](REFERENCE.md#сборка-и-установка) нужны дополнительные инструменты.
+
+Если домашний каталог на HDD, а новая ВМ должна лежать на SSD, сначала задайте `export HAYATE_DATA_DIR=/mnt/ssd/wsm-linux`, заменив путь на свой. Убедитесь, что раздел смонтирован, а каталог доступен для записи. Используйте тот же путь во всех терминалах и в окружении демона. Старые диски автоматически не переносятся.
 
 Запустите `wsm-linux doctor`. Исправьте `fail` и прочитайте `warn`: отсутствие ключа, прошивки или образа может помешать запуску, даже если сама проверка прошла. `wsm-linux tune` без `--apply` только показывает настройки.
 
@@ -20,11 +22,10 @@
 
 ```bash
 sudo wsm-linux tune --apply                 # /etc/modprobe.d/hayate-kvm.conf + /sys/.../ignore_msrs=1
-sudo wsm-linux tune --apply --hugepages 8192   # опционально: пул 2 MiB страниц на 8 GiB
 ```
 
 - `wsm-linux tune --apply` пишет `options kvm ignore_msrs=1 report_ignored_msrs=0` в `/etc/modprobe.d/hayate-kvm.conf` и пытается применить параметр на лету. Если в выводе есть «ignore_msrs is not active yet» — **перезагрузитесь**.
-- `--hugepages N` выделяет `N` MiB в 2 MiB страницах (`/proc/sys/vm/nr_hugepages`) и создаёт `/etc/sysctl.d/90-hayate-hugepages.conf`. Если пул выделился не полностью, `tune` об этом скажет (фрагментация памяти — поможет перезагрузка).
+- Необязательный `--hugepages N` задаёт **общий** размер пула в МиБ, а не прибавку. Укажите положительное чётное число. При размере страницы, отличном от 2 МиБ, или если после расширения пула Linux останется меньше 4 ГиБ доступной памяти, команда откажется менять настройки. Пул сохраняется в `/etc/sysctl.d/90-hayate-hugepages.conf`. Даже при выключенной ВМ эта память недоступна обычным приложениям.
 - Проверка: `wsm-linux doctor` → `KVM ignore_msrs [ OK ]`; `wsm-linux plan macos` покажет `memory backend file (2M hugepages)`.
 
 ## 2. Ассеты: OpenCore, OVMF, восстановительный образ
@@ -45,6 +46,8 @@ wsm-linux setup recovery --product sonoma   # macOS 14 Sonoma; список пр
 
 ```bash
 wsm-linux disk create macos --size 64G
+wsm-linux disk info macos
+wsm-linux plan macos --install
 wsm-linux up macos --install --detach
 wsm-linux view macos
 ```

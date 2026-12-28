@@ -1,6 +1,8 @@
 #include "runner.hpp"
 
 #include "json.hpp"
+#include "probe.hpp"
+#include "qmp.hpp"
 #include "util.hpp"
 
 #include <algorithm>
@@ -156,11 +158,95 @@ void scan_and_pin(pid_t pid, const AffinityRule& rule, std::set<int>& seen, PinS
     }
 }
 
-void write_state(const std::string& path, const std::string& status,
+std::string validate_launch(const JsonValue& plan, std::vector<std::string>& args, const std::string& dir) {
+    if (const auto* errors = plan.find("errors"); errors && (!errors->is_array() || !errors->as_array().empty())) {
+        return "saved plan contains errors";
+    }
+    const auto* qmp = plan.find("qmp");
+    if (qmp && (!qmp->is_string() || qmp->as_string().empty() || qmp->as_string().size() >= sizeof(sockaddr_un::sun_path) ||
+                qmp->as_string().find_first_of(",\0", 0, 2) != std::string::npos)) return "invalid QMP path";
+    const auto* memory = plan.find("memory_mib");
+    const auto* backend = plan.find("memory_backend");
+    const auto* huge = backend ? backend->find("hugepages") : nullptr;
+    const bool pooled = huge && huge->as_bool();
+    if (memory && (!memory->is_int() || memory->as_int() <= 0)) return "invalid memory_mib";
+    if (backend && (!memory || !huge || !huge->is_bool() || !backend->find("kind") ||
+                    backend->at("kind").as_string("") != (pooled ? "hugepages" : "ram"))) {
+        return "invalid memory backend";
+    }
+    const uint64_t required = memory ? memory->as_int() : 0;
+    const auto size = std::to_string(required) + "M";
+    bool has_size = false, has_backend = false, has_image = false, has_qmp = false;
+    for (size_t index = 1; index < args.size(); ++index) {
+        const auto& option = args[index];
+        if (option != "-m" && option != "-object" && option != "-drive" && option != "-qmp") continue;
+        if (++index == args.size()) return "missing argument for " + option;
+        auto& value = args[index];
+        if (option == "-qmp") {
+            if (!qmp || has_qmp || value != "unix:" + qmp->as_string() + ",server=on,wait=off") {
+                return "QMP address does not match plan";
+            }
+            has_qmp = true;
+            continue;
+        }
+        if (option == "-m") {
+            if (memory && (has_size || value != size)) return "-m does not match memory_mib";
+            has_size = true;
+            continue;
+        }
+        auto fields = split(value, ',');
+        const auto has = [&](const std::string& field) { return std::find(fields.begin(), fields.end(), field) != fields.end(); };
+        const auto count = [&](std::string_view key) {
+            return std::count_if(fields.begin(), fields.end(), [&](const auto& field) { return field.starts_with(key); });
+        };
+        if (option == "-object" && has("id=ram") && memory) {
+            if (has_backend || count("id=") != 1 || count("size=") != 1 || !has("size=" + size) ||
+                fields.front() != (pooled ? "memory-backend-file" : "memory-backend-ram") ||
+                (pooled && (!has("mem-path=/dev/hugepages") || count("mem-path=") != 1))) {
+                return "RAM object does not match memory backend";
+            }
+            has_backend = true;
+        }
+        if (option != "-drive" || !has("id=MacHDD")) continue;
+        if (has_image || count("id=") != 1 || count("file=") != 1 || count("aio=") > 1) return "ambiguous MacHDD drive";
+        has_image = true;
+        for (auto& field : fields) {
+            if (field.starts_with("file=")) {
+                auto path = field.substr(5);
+                if (!path.starts_with('/')) path = dir + "/" + path;
+                if (auto error = disk_error(path, probe_storage(path)); !error.empty()) return error;
+            }
+            if (field == "aio=io_uring" && !qemu_uring_available(args.front())) {
+                std::fprintf(stderr, "io_uring not verified at launch; using aio=threads for this run\n");
+                field = "aio=threads";
+                value = join(fields, ",");
+            }
+        }
+    }
+    if (plan.find("disk_bus") && !has_image) return "missing MacHDD drive";
+    if (qmp && !has_qmp) return "missing QMP argument";
+    if (memory) {
+        if (!has_size || (backend && !has_backend)) return "incomplete memory arguments";
+        Host host;
+        read_resources(host);
+        const auto* automatic = plan.find("memory_auto");
+        const bool auto_memory = automatic && automatic->as_bool();
+        const uint64_t available = auto_memory ? host.auto_available_mib() : std::min(host.mem_total_kib, host.mem_available_kib) / 1024;
+        const auto reserve = !pooled && auto_memory ? host.reserve_mib() : Host::min_reserve_mib;
+        if (pooled && host.hugepages_available_mib() < required) return "not enough free 2 MiB hugepages for saved plan";
+        if (available < reserve || (!pooled && required > available - reserve)) {
+            return "not enough memory for saved plan: " + std::to_string(available) + " MiB available, " +
+                   std::to_string(reserve) + " MiB reserved for Linux";
+        }
+    }
+    return {};
+}
+
+bool write_state(const std::string& path, const std::string& status,
                  const JsonValue& plan, pid_t engine_pid, pid_t qemu_pid, int64_t started_at,
                  const std::string& started_iso, const std::string& plan_file,
                  int exit_code, int term_signal, int64_t stopped_at) {
-    if (path.empty()) return;
+    if (path.empty()) return false;
     JsonWriter w;
     w.begin_object();
     w.kv("name", plan.find("name") ? plan.find("name")->as_string("macos") : std::string("macos"));
@@ -191,7 +277,9 @@ void write_state(const std::string& path, const std::string& status,
     if (term_signal >= 0) w.kv("term_signal", term_signal);
     w.end_object();
     std::string err;
-    write_file_atomic(path, w.take(), &err);
+    if (write_file_atomic(path, w.take(), &err)) return true;
+    std::fprintf(stderr, "cannot save VM state %s: %s\n", path.c_str(), err.c_str());
+    return false;
 }
 
 } // namespace
@@ -244,11 +332,22 @@ int runner_cli(int argc, char** argv) {
         return 2;
     }
     std::vector<std::string> qargv;
-    for (const auto& e : argv_v->as_array()) qargv.push_back(e.as_string(""));
-    if (qargv.empty() || qargv[0].empty()) {
-        std::fprintf(stderr, "plan argv[0] is empty\n");
+    for (const auto& arg : argv_v->as_array()) {
+        if (!arg.is_string() || arg.as_string().find('\0') != std::string::npos) {
+            std::fprintf(stderr, "invalid argument in plan\n");
+            return 2;
+        }
+        qargv.push_back(arg.as_string());
+    }
+    if (qargv.front().empty() || qargv.front().starts_with('-')) {
+        std::fprintf(stderr, "invalid executable in plan\n");
         return 2;
     }
+    if (auto error = validate_launch(plan, qargv, plan_dir); !error.empty()) {
+        std::fprintf(stderr, "%s; regenerate with wsm-linux up\n", error.c_str());
+        return 2;
+    }
+    std::get<JsonValue::Object>(plan.v)["argv"] = JsonValue::Array(qargv.begin(), qargv.end());
     std::string events_file = a.get("events", plan_dir + "/events.jsonl");
     std::string qemu_log = a.get("qemu-log", plan_dir + "/qemu.log");
     EventLog events{events_file};
@@ -320,15 +419,28 @@ int runner_cli(int argc, char** argv) {
         return 1;
     }
     for (int signal : {SIGCHLD, SIGTERM, SIGINT, SIGHUP}) ::signal(signal, SIG_DFL);
+    int gate[2];
+    if (::pipe2(gate, O_CLOEXEC) != 0) {
+        std::perror("startup pipe");
+        ::sigprocmask(SIG_SETMASK, &previous_mask, nullptr);
+        ::close(log_fd);
+        return 1;
+    }
     pid_t pid = ::fork();
     if (pid < 0) {
         std::fprintf(stderr, "fork failed: %s\n", std::strerror(errno));
+        ::close(gate[0]);
+        ::close(gate[1]);
         ::sigprocmask(SIG_SETMASK, &previous_mask, nullptr);
         ::close(log_fd);
         return 1;
     }
     if (pid == 0) {
         ::sigprocmask(SIG_SETMASK, &previous_mask, nullptr);
+        ::close(gate[1]);
+        char ready;
+        if (::read(gate[0], &ready, 1) != 1) _exit(1);
+        ::close(gate[0]);
         ::setsid();
         int devnull = ::open("/dev/null", O_RDONLY);
         if (devnull >= 0) {
@@ -338,18 +450,28 @@ int runner_cli(int argc, char** argv) {
         ::dup2(log_fd, STDOUT_FILENO);
         ::dup2(log_fd, STDERR_FILENO);
         if (log_fd > 2) ::close(log_fd);
-        if (::chdir(plan_dir.c_str()) != 0) { /* keep cwd */ }
+        if (::chdir(plan_dir.c_str()) != 0) {
+            std::perror("cannot enter VM directory");
+            _exit(1);
+        }
         ::execvp(cargv[0], cargv.data());
         std::fprintf(stderr, "hayate-engine: exec %s failed: %s\n", cargv[0], std::strerror(errno));
         _exit(127);
     }
     ::close(log_fd);
 
+    ::close(gate[0]);
     ::signal(SIGPIPE, SIG_IGN);
 
     int64_t started_at = unix_time_now();
     std::string started_iso = iso_time_now();
-    write_state(state_file, "starting", plan, ::getpid(), pid, started_at, started_iso, plan_file, -1, -1, 0);
+    if (!write_state(state_file, "starting", plan, ::getpid(), pid, started_at, started_iso, plan_file, -1, -1, 0) ||
+        ::write(gate[1], "1", 1) != 1) {
+        ::close(gate[1]);
+        while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+        return 1;
+    }
+    ::close(gate[1]);
     {
         JsonWriter ev;
         ev.begin_object();
@@ -369,6 +491,7 @@ int runner_cli(int argc, char** argv) {
     using namespace std::chrono;
     const auto start_time = steady_clock::now();
     auto next_scan = start_time + milliseconds(30);
+    auto next_qmp = next_scan;
     auto kill_at = steady_clock::time_point::max();
     bool term_sent = false;
     int status = 0;
@@ -392,20 +515,33 @@ int runner_cli(int argc, char** argv) {
             scan_threads = housekeeping || stats.pinned_vcpu < expected_vcpus;
             next_scan = now + milliseconds(now - start_time < seconds(3) ? 100 : housekeeping ? 1000 : 500);
         }
-        if (!marked_running && !term_sent) {
-            const bool vcpus_ready = (stats.pinned_vcpu > 0);
-            struct stat socket_info {};
-            const bool qmp_ready = !qmp.empty() && ::lstat(qmp.c_str(), &socket_info) == 0 && S_ISSOCK(socket_info.st_mode);
-            if (vcpus_ready || qmp_ready) {
+        if (!marked_running && !term_sent && (qmp.empty() || now >= next_qmp)) {
+            bool ready = stats.pinned_vcpu > 0;
+            if (!qmp.empty()) {
+                QmpClient client;
+                std::string error, result;
+                ready = client.connect(qmp, 250, error) && client.negotiate(error) && client.query_status(result, error);
+                if (ready) {
+                    const auto state = json_parse(result).at("status").as_string();
+                    ready = state == "running" || state == "prelaunch" || state == "paused";
+                }
+                next_qmp = steady_clock::now() + milliseconds(now - start_time < seconds(1) ? 50 : 250);
+            }
+            if (ready) {
+                if (!write_state(state_file, "running", plan, ::getpid(), pid, started_at, started_iso, plan_file, -1, -1, 0)) {
+                    term_sent = true;
+                    kill_at = steady_clock::now() + seconds(10);
+                    ::kill(pid, SIGTERM);
+                    continue;
+                }
                 marked_running = true;
-                write_state(state_file, "running", plan, ::getpid(), pid, started_at, started_iso, plan_file, -1, -1, 0);
                 JsonWriter ev;
                 ev.begin_object();
                 ev.kv("ts", unix_time_now());
                 ev.kv("event", "running");
                 ev.kv("pid", static_cast<int64_t>(pid));
                 ev.kv("pinned_vcpu_threads", stats.pinned_vcpu);
-                ev.kv("qmp_ready", qmp_ready);
+                ev.kv("qmp_ready", !qmp.empty());
                 ev.end_object();
                 events.write_line(ev);
             }
@@ -419,7 +555,7 @@ int runner_cli(int argc, char** argv) {
         else {
             if (scan_threads) deadline = std::min(deadline, next_scan);
             if (!marked_running && !qmp.empty()) {
-                deadline = std::min(deadline, now + milliseconds(now - start_time < seconds(3) ? 40 : 250));
+                deadline = std::min(deadline, next_qmp);
             }
         }
         const auto delay = std::max<int64_t>(0, ceil<milliseconds>(deadline - steady_clock::now()).count());

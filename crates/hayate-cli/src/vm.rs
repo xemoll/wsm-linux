@@ -216,6 +216,20 @@ pub(crate) fn write_atomic(path: &Path, data: &str) -> Result<()> {
     util::publish_file(path, true, |tmp| Ok(fs::write(tmp, data)?))
 }
 
+fn print_storage(storage: &Value) {
+    let kind = vstr(storage, "kind").to_ascii_uppercase();
+    let device = vstr(storage, "device");
+    let free = if vint(storage, "total_bytes") > 0 {
+        format!(
+            ", {} free",
+            util::human_bytes(vint(storage, "available_bytes") as u64)
+        )
+    } else {
+        String::new()
+    };
+    println!("  host storage    {kind} {device}{free}");
+}
+
 fn print_plan_human(v: &Value) {
     let name = vstr(v, "name");
     let mb = v.get("memory_backend").cloned().unwrap_or(Value::Null);
@@ -241,6 +255,9 @@ fn print_plan_human(v: &Value) {
         vstr(v, "aio"),
         vstr(v, "disk_bus")
     );
+    if let Some(storage) = v.get("storage") {
+        print_storage(storage);
+    }
     println!("  gpu             {}", vstr(v, "gpu"));
     println!(
         "  vnc             {}",
@@ -846,8 +863,11 @@ pub fn cmd_disk(ctx: &Ctx, cmd: &DiskCmd) -> Result<i32> {
             ensure_name(name)?;
             let disk = existing_disk(&paths::vm_dir(name))?;
             let out = run_qemu_img(&["info", "--output=json", disk.to_str().unwrap_or("")])?;
-            let val: Value = serde_json::from_slice(&out.stdout)
+            let mut val: Value = serde_json::from_slice(&out.stdout)
                 .context("qemu-img info returned invalid JSON")?;
+            if let Some(storage) = engine::storage(&disk) {
+                val["storage"] = storage;
+            }
             if ctx.json {
                 util::print_json(&val)?;
             } else {
@@ -860,6 +880,9 @@ pub fn cmd_disk(ctx: &Ctx, cmd: &DiskCmd) -> Result<i32> {
                 };
                 println!("name          {name}");
                 println!("path          {}", disk.display());
+                if let Some(storage) = val.get("storage") {
+                    print_storage(storage);
+                }
                 println!(
                     "format        {}",
                     val.get("format").and_then(Value::as_str).unwrap_or("?")
@@ -885,21 +908,41 @@ pub fn cmd_disk(ctx: &Ctx, cmd: &DiskCmd) -> Result<i32> {
             let metadata: Value = serde_json::from_slice(&info.stdout)?;
             if metadata["format"] != "qcow2"
                 || metadata["encrypted"] == true
+                || metadata["backing-filename"].is_string()
+                || metadata["format-specific"]["data"]["data-file"].is_string()
+                || metadata["format-specific"]["data"]["bitmaps"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
                 || metadata["snapshots"]
                     .as_array()
                     .is_some_and(|items| !items.is_empty())
             {
-                bail!("compaction requires an unencrypted qcow2 disk without internal snapshots; conversion would discard them");
+                bail!("compaction requires a standalone unencrypted qcow2 disk without internal snapshots or persistent bitmaps");
             }
+            let virtual_size = metadata["virtual-size"]
+                .as_u64()
+                .context("missing disk virtual size")?;
             let before = fs::metadata(&disk)?.blocks() * 512;
             let opts = format!("compression_type={comp},lazy_refcounts=on,cluster_size=65536");
-            let after = util::publish_file(&disk, true, |tmp| {
+            let smaller = |file: &fs::File| Ok(file.metadata()?.blocks() * 512 < before);
+            util::publish_file_if(&disk, true, smaller, |tmp| {
                 let target = tmp.to_str().context("disk path is not UTF-8")?;
-                run_qemu_img(&["convert", "-O", "qcow2", "-c", "-o", &opts, source, target])?;
+                run_qemu_img(&[
+                    "convert", "-m", "2", "-f", "qcow2", "-O", "qcow2", "-c", "-o", &opts, source,
+                    target,
+                ])?;
                 run_qemu_img(&["check", "-f", "qcow2", target])
                     .context("compacted disk failed qemu-img check")?;
-                Ok(fs::metadata(tmp)?.blocks() * 512)
+                let info = run_qemu_img(&["info", "-f", "qcow2", "--output=json", target])?;
+                let compacted: Value = serde_json::from_slice(&info.stdout)?;
+                if compacted["virtual-size"].as_u64() != Some(virtual_size) {
+                    bail!("compacted disk has a different virtual size");
+                }
+                run_qemu_img(&["compare", "-f", "qcow2", "-F", "qcow2", source, target])
+                    .context("compacted disk failed qemu-img compare")?;
+                Ok(())
             })?;
+            let after = fs::metadata(&disk)?.blocks() * 512;
             let saved = before.saturating_sub(after);
             let saved_pct = if before > 0 {
                 (saved as f64 / before as f64) * 100.0
@@ -915,8 +958,10 @@ pub fn cmd_disk(ctx: &Ctx, cmd: &DiskCmd) -> Result<i32> {
                     "after_bytes": after,
                     "saved_bytes": saved,
                     "saved_pct": saved_pct,
-                    "compacted": true,
+                    "compacted": after < before,
                 }))?;
+            } else if after >= before {
+                println!("kept {}: {comp} did not save space", disk.display());
             } else {
                 println!(
                     "compacted {} ({comp}): {} -> {} (saved {}, {:.1}%)",

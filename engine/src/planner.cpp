@@ -3,9 +3,12 @@
 #include "util.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <cctype>
 #include <set>
+#include <stdexcept>
+#include <sys/un.h>
 #include <unistd.h>
 
 namespace hayate {
@@ -59,12 +62,19 @@ bool parse_resolution(const std::string& res, int& xres, int& yres) {
 int vgamem_for_resolution(int w, int h) {
     const int64_t bytes = static_cast<int64_t>(w) * static_cast<int64_t>(h) * 4;
     const int64_t mib = (bytes + (1024 * 1024 - 1)) / (1024 * 1024);
-    return static_cast<int>(std::clamp<int64_t>(mib, 8, 512));
+    return static_cast<int>(std::bit_ceil(static_cast<unsigned>(std::max<int64_t>(mib, 8))));
 }
 
 } // namespace
 
 Plan build_plan(const Host& h, const PlanSpec& s) {
+    const Storage storage = probe_storage(s.disk);
+    const bool automatic = s.aio.empty() || s.aio == "auto";
+    const bool check = s.aio == "io_uring" || (automatic && storage.solid_state());
+    return build_plan(h, s, storage, check && qemu_uring_available(s.qemu_bin.empty() ? h.qemu_path : s.qemu_bin));
+}
+
+Plan build_plan(const Host& h, const PlanSpec& s, const Storage& storage, bool uring_available) {
     Plan p;
     p.name = s.name.empty() ? "macos" : s.name;
     p.profile = s.profile.empty() ? "kaze" : s.profile;
@@ -94,7 +104,7 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
     const int phys = std::max(1, p.host_cores);
     int auto_vcpus = h.recommended_vcpus();
     if (is_hayate && h.threads_per_core < 2 && phys > 1) auto_vcpus = std::min(auto_vcpus, phys - 1);
-    if (is_shizuku) auto_vcpus = std::min(2, phys);
+    if (is_shizuku) auto_vcpus = std::min(2, auto_vcpus);
 
     int vcpus = s.cpus > 0 ? s.cpus : auto_vcpus;
     if (vcpus < 1) {
@@ -104,6 +114,11 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
     if (vcpus > phys) {
         p.warnings.push_back(fmt("requested %d vCPUs but host has %d physical cores; clamping to %d (guest threads=1)", vcpus, phys, phys));
         vcpus = phys;
+    }
+    p.cpu_quota = h.cpu_quota;
+    if (h.cpu_quota > 0 && vcpus > h.cpu_quota) {
+        p.warnings.push_back(fmt("CPU quota limits this process to %d vCPU(s); reducing from %d", h.cpu_quota, vcpus));
+        vcpus = h.cpu_quota;
     }
     p.vcpus = vcpus;
 
@@ -144,63 +159,34 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
     }
 
     // ---- Memory planning ----
-    uint64_t desired_mem = s.memory_mib > 0 ? static_cast<uint64_t>(s.memory_mib) : (is_shizuku ? 4096ULL : 8192ULL);
-    const uint64_t host_reserve_mib = 2048;
-    const uint64_t avail_mib = h.mem_available_kib / 1024;
-    const uint64_t total_mib = h.mem_total_kib / 1024;
-    const uint64_t usable_mib = std::min(avail_mib, total_mib);
-    uint64_t cap_mib = usable_mib > host_reserve_mib ? usable_mib - host_reserve_mib : 0;
-    if (cap_mib >= 1024) cap_mib = (cap_mib / 256) * 256; // 256 MiB grain, also 2 MiB hugepage aligned
-    if (cap_mib < 1024) {
-        p.errors.push_back(fmt("not enough available memory: %llu MiB available, 2048 MiB is reserved for the host", static_cast<unsigned long long>(avail_mib)));
-        cap_mib = 1024;
+    const uint64_t desired = s.memory_mib > 0 ? s.memory_mib / 256 * 256 : (is_shizuku ? 4096 : 8192);
+    p.memory_auto = s.memory_mib == 0;
+    const uint64_t available = p.memory_auto ? h.auto_available_mib() : std::min(h.mem_available_kib, h.mem_total_kib) / 1024;
+    p.host_reserve_mib = p.memory_auto ? h.reserve_mib() : Host::min_reserve_mib;
+    if (available < p.host_mem_available_mib) p.warnings.push_back("automatic memory limited by cgroup memory.high to avoid reclaim stalls");
+    const uint64_t pool = h.hugepages_available_mib() / 256 * 256;
+    const bool want_hp = s.hugepages == 1 || (s.hugepages == -1 && (!is_shizuku || (p.memory_auto && pool >= desired)));
+    p.hugepages = want_hp && (pool >= desired || (pool >= 2048 && (s.memory_mib == 0 || pool * 4 >= desired * 3)));
+    uint64_t capacity = 0;
+    if (p.hugepages) {
+        p.memory_backend_kind = "hugepages";
+        p.host_reserve_mib = Host::min_reserve_mib;
+        if (available >= p.host_reserve_mib) capacity = pool;
+    } else {
+        if (available > p.host_reserve_mib) capacity = (available - p.host_reserve_mib) / 256 * 256;
+        if (s.hugepages == 1) p.warnings.push_back("not enough writable, unreserved 2 MiB hugepages; using regular RAM");
     }
-    if (desired_mem > cap_mib) {
-        p.warnings.push_back(fmt("memory clamped from %llu MiB to %llu MiB (available %llu MiB, host reserve %llu MiB)",
-                                 static_cast<unsigned long long>(desired_mem), static_cast<unsigned long long>(cap_mib),
-                                 static_cast<unsigned long long>(avail_mib), static_cast<unsigned long long>(host_reserve_mib)));
-        desired_mem = cap_mib;
+    if (capacity < std::min<uint64_t>(1024, desired)) {
+        p.errors.push_back("not enough available memory: " + std::to_string(available) + " MiB available, " +
+                           std::to_string(p.host_reserve_mib) + " MiB reserved for Linux; close applications and try again");
+    } else if (desired > capacity) {
+        p.warnings.push_back("memory clamped from " + std::to_string(desired) + " MiB to " + std::to_string(capacity) +
+                             (p.hugepages ? " MiB to fit the free hugepage pool" : " MiB to leave " + std::to_string(p.host_reserve_mib) + " MiB for Linux"));
     }
-    desired_mem = (desired_mem / 256) * 256;
-    if (desired_mem < 512) desired_mem = 512;
-    p.memory_mib = static_cast<int>(desired_mem);
-
-    // ---- Hugepages ----
-    bool want_hp = s.hugepages == 1 || (s.hugepages == -1 && !is_shizuku);
-    p.hugepages = false;
-    p.memory_backend_kind = "ram";
-    if (want_hp) {
-        const uint64_t hp_page_mib = h.hugepage_size_kib / 1024;
-        const uint64_t hp_free_mib = hp_page_mib ? ((h.hugepages_free * hp_page_mib) / 256) * 256 : 0;
-        uint64_t need_pages = hp_page_mib ? (desired_mem + hp_page_mib - 1) / hp_page_mib : 0;
-        const bool hp_dir_exists = dir_exists("/dev/hugepages");
-        const bool hp_dir_writable = hp_dir_exists && ::access("/dev/hugepages", R_OK | W_OK | X_OK) == 0;
-        // If hugepages are pre-allocated and cover >= 2 GiB (and at least 75% of desired memory),
-        // snap down to the pool so we don't waste the entire pool AND duplicate it in anonymous RAM.
-        if (hp_page_mib >= 2 && h.hugepage_size_kib == 2048 && hp_dir_writable &&
-            h.hugepages_free < need_pages && hp_free_mib >= 2048 &&
-            (s.memory_mib == 0 || hp_free_mib * 4 >= desired_mem * 3)) {
-            p.warnings.push_back(fmt("aligned guest memory from %llu MiB down to %llu MiB to fit the free 2M hugepages pool (avoids wasting %llu MiB of reserved hugepages)",
-                                     static_cast<unsigned long long>(desired_mem),
-                                     static_cast<unsigned long long>(hp_free_mib),
-                                     static_cast<unsigned long long>(hp_free_mib)));
-            desired_mem = hp_free_mib;
-            p.memory_mib = static_cast<int>(desired_mem);
-            need_pages = (desired_mem + hp_page_mib - 1) / hp_page_mib;
-        }
-        if (hp_page_mib >= 2 && h.hugepage_size_kib == 2048 && hp_dir_writable && h.hugepages_free >= need_pages && need_pages > 0) {
-            p.hugepages = true;
-            p.memory_backend_kind = "hugepages";
-        } else if (hp_dir_exists && !hp_dir_writable && h.hugepages_free >= need_pages && need_pages > 0) {
-            p.warnings.push_back("hugepages pool is ready, but /dev/hugepages is not writable by this user; falling back to anonymous RAM (run with group hugepages or chmod/chown /dev/hugepages to use it)");
-        } else if (s.hugepages == 1) {
-            p.warnings.push_back(fmt("hugepages requested but unavailable (need %llu 2M pages, free %llu, /dev/hugepages %s); using anonymous RAM",
-                                     static_cast<unsigned long long>(need_pages), static_cast<unsigned long long>(h.hugepages_free),
-                                     hp_dir_exists ? "present" : "missing"));
-        } else {
-            p.warnings.push_back(fmt("hugepages pool is empty (0 planned 2M pages); using anonymous RAM. Run 'hayate tune --hugepages' to allocate a pool"));
-        }
-    }
+    p.memory_mib = static_cast<int>(std::min(desired, std::max<uint64_t>(1024, capacity)));
+    if (h.memory_pressure >= 1) p.warnings.push_back("Linux is waiting for memory; close heavy applications before starting the VM");
+    if (h.io_pressure >= 20) p.warnings.push_back("high host I/O pressure: wait for other disk activity to finish if the VM stalls");
+    if (h.cpu_pressure >= 20) p.warnings.push_back("high CPU pressure: other processes are waiting for CPU time");
 
     // ---- Storage ----
     p.cache = s.cache;
@@ -211,28 +197,27 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
         p.warnings.push_back("unknown cache mode '" + p.cache + "'; using 'writeback'");
         p.cache = "writeback";
     }
-    bool qemu_supports_uring = true;
     int qmaj = 0, qmin = 0;
-    if (parse_qemu_version(h.qemu_version, qmaj, qmin)) {
-        if (qmaj < 5) qemu_supports_uring = false;
+    p.storage = storage;
+    if (auto error = disk_error(s.disk, storage); !error.empty()) {
+        p.errors.push_back(error);
+    } else if (storage.total_bytes && storage.available_bytes < (4ULL << 30)) {
+        p.warnings.push_back("less than 4 GiB free on the VM disk filesystem; a growing image may pause the guest");
     }
+    if (storage.kind == "tmpfs") p.warnings.push_back("VM disk is on tmpfs: it uses host memory and will not survive a reboot");
     p.aio = s.aio;
-    if (p.aio.empty() || p.aio == "auto") p.aio = (p.cache == "writeback" || !qemu_supports_uring) ? "threads" : "io_uring";
+    if (p.aio.empty() || p.aio == "auto") p.aio = storage.solid_state() && uring_available ? "io_uring" : "threads";
     if (p.aio != "io_uring" && p.aio != "threads") {
         p.warnings.push_back("unknown aio mode '" + p.aio + "'; using 'threads'");
         p.aio = "threads";
     }
-    if (p.aio == "io_uring" && !qemu_supports_uring) {
-        p.warnings.push_back("QEMU is older than 5.0; falling back from io_uring to threads");
+    if (p.aio == "io_uring" && !uring_available) {
+        p.warnings.push_back("could not verify io_uring with this QEMU in the current environment; using aio=threads");
         p.aio = "threads";
     }
     p.io_uring = p.aio == "io_uring";
-    if (h.disk_rotational && p.cache == "none") {
-        p.warnings.push_back("VM disk lives on a rotational HDD (" + (h.disk_device.empty() ? std::string("?") : h.disk_device) +
-                             "); cache=none causes ~50-85 ms random I/O stalls. Use cache=writeback and aio=threads");
-    }
-    if (h.disk_rotational && p.aio == "io_uring") {
-        p.warnings.push_back("io_uring with random 4K I/O on a rotational HDD is slow; use aio=threads");
+    if (storage.kind == "hdd" && (p.cache == "none" || p.io_uring)) {
+        p.warnings.push_back("VM disk is on a rotational HDD (" + storage.device + "); try cache=writeback and aio=threads if I/O stalls");
     }
     if (p.disk_bus != "sata" && p.disk_bus != "nvme" && p.disk_bus != "virtio") {
         p.errors.push_back("unsupported disk bus '" + p.disk_bus + "' (expected sata, nvme or virtio)");
@@ -291,6 +276,11 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
     p.resolution = fmt("%dx%d", xres, yres);
 
     // ---- Required paths ----
+    for (const auto* path : {&s.vm_dir, &s.disk, &s.opencore, &s.ovmf_code, &s.ovmf_vars, &s.base_system}) {
+        if (path->find(',') != std::string::npos) {
+            p.errors.push_back("QEMU device paths cannot contain commas: " + *path);
+        }
+    }
     if (s.vm_dir.empty()) p.errors.push_back("vm_dir is required");
     if (s.opencore.empty()) p.errors.push_back("opencore image path is required (see 'hayate setup')");
     else if (!path_exists(s.opencore)) p.errors.push_back("OpenCore image not found: " + s.opencore);
@@ -298,8 +288,6 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
     else if (!path_exists(s.ovmf_code)) p.errors.push_back("OVMF code file not found: " + s.ovmf_code);
     if (s.ovmf_vars.empty()) p.errors.push_back("OVMF vars path is required (see 'hayate setup')");
     else if (!path_exists(s.ovmf_vars)) p.errors.push_back("OVMF vars file not found: " + s.ovmf_vars);
-    if (s.disk.empty()) p.errors.push_back("macOS disk image path is required");
-    else if (!path_exists(s.disk)) p.errors.push_back("macOS disk image not found: " + s.disk);
     if (s.install && s.base_system.empty()) p.errors.push_back("install mode requires base_system (BaseSystem.img)");
     else if (!s.base_system.empty() && !path_exists(s.base_system)) p.errors.push_back("BaseSystem image not found: " + s.base_system);
 
@@ -326,8 +314,8 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
                                  " detected; QEMU >= 8.2.2 is recommended for modern macOS (Ventura+ needs AVX2 on the host)");
         }
     }
-    if (!h.has_avx2) p.warnings.push_back("host CPU does not expose AVX2; macOS Ventura and newer will not boot");
-    if (h.nvidia_gpu) p.warnings.push_back("host GPU is NVIDIA; macOS has no modern NVIDIA driver, GPU acceleration is unavailable (using " + p.gpu + ")");
+    if (!h.has_avx2 || !h.has_avx || !h.has_xsave) p.warnings.push_back("AVX2 is unavailable; modern macOS guests may not boot");
+    if (p.gpu != "none") p.warnings.push_back("virtual display uses software rendering; the Linux GPU is not passed through to macOS");
 
     // ---- QEMU argv ----
     std::vector<std::string>& a = p.argv;
@@ -344,14 +332,26 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
     } else if (s.cpu_model == "macos" || s.cpu_model.empty()) {
         std::string cpu_flags = "Skylake-Client,-hle,-rtm,kvm=on,vendor=GenuineIntel";
         if (!h.has_pcid) cpu_flags += ",-pcid";
-        if (h.has_nonstop_tsc || (!h.has_svm && !h.has_vmx)) cpu_flags += ",+invtsc";
-        cpu_flags += ",vmware-cpuid-freq=on,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt";
-        if (h.has_avx2) cpu_flags += ",+avx2";
-        if (h.has_fma) cpu_flags += ",+fma";
-        if (h.has_bmi1) cpu_flags += ",+bmi1";
-        if (h.has_bmi2) cpu_flags += ",+bmi2";
-        if (h.has_f16c) cpu_flags += ",+f16c";
-        if (h.has_movbe) cpu_flags += ",+movbe";
+        if (h.has_nonstop_tsc) cpu_flags += ",+invtsc";
+        cpu_flags += ",vmware-cpuid-freq=on";
+        const auto feature = [&](const char* name, bool available) {
+            cpu_flags += available ? ",+" : ",-";
+            cpu_flags += name;
+        };
+        feature("ssse3", h.has_ssse3);
+        feature("sse4.2", h.has_sse4_2);
+        feature("popcnt", h.has_popcnt);
+        feature("aes", h.has_aes);
+        feature("xsave", h.has_xsave);
+        feature("xsaveopt", h.has_xsaveopt && h.has_xsave);
+        const bool avx = h.has_avx && h.has_xsave;
+        feature("avx", avx);
+        feature("avx2", h.has_avx2 && avx);
+        feature("fma", h.has_fma && avx);
+        feature("bmi1", h.has_bmi1);
+        feature("bmi2", h.has_bmi2);
+        feature("f16c", h.has_f16c && avx);
+        feature("movbe", h.has_movbe);
         cpu_flags += ",check";
         p.cpu_arg = std::move(cpu_flags);
     } else {
@@ -363,7 +363,7 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
     if (p.hugepages) {
         a.push_back("-object");
         a.push_back(fmt("memory-backend-file,id=ram,size=%dM,mem-path=/dev/hugepages,share=on,prealloc=on,prealloc-threads=%d",
-                        p.memory_mib, std::max(1, p.vcpus)));
+                        p.memory_mib, std::clamp(p.vcpus, 1, 2)));
     } else {
         a.push_back("-object");
         a.push_back(fmt("memory-backend-ram,id=ram,size=%dM,share=on", p.memory_mib));
@@ -390,7 +390,7 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
     const std::string hdd_drive = fmt("id=MacHDD,if=none,file=%s,format=qcow2,cache=%s,aio=%s,discard=unmap,detect-zeroes=unmap,l2-cache-size=%s,cache-clean-interval=900",
                                       s.disk.c_str(), p.cache.c_str(), p.aio.c_str(), l2_cache);
     if (p.disk_bus == "virtio") {
-        a.push_back("-object"); a.push_back("iothread,id=io1");
+        a.push_back("-object"); a.push_back(is_shizuku ? "iothread,id=io1,poll-max-ns=0" : "iothread,id=io1");
         a.push_back("-drive"); a.push_back(hdd_drive);
         a.push_back("-device"); a.push_back(fmt("virtio-blk-pci,drive=MacHDD,iothread=io1,num-queues=%d", std::max(1, p.vcpus)));
     } else if (p.disk_bus == "nvme") {
@@ -399,7 +399,8 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
         a.push_back("-device"); a.push_back(fmt("nvme,drive=MacHDD,serial=HAYATE0001,max_ioqpairs=%d", ioq));
     } else {
         a.push_back("-drive"); a.push_back(hdd_drive);
-        a.push_back("-device"); a.push_back("ide-hd,bus=sata.4,drive=MacHDD");
+        a.push_back("-device");
+        a.push_back(storage.solid_state() ? "ide-hd,bus=sata.4,drive=MacHDD,rotation_rate=1" : "ide-hd,bus=sata.4,drive=MacHDD");
     }
     if (p.gpu == "vmware-svga") {
         a.push_back("-vga"); a.push_back("none");
@@ -466,6 +467,9 @@ Plan build_plan(const Host& h, const PlanSpec& s) {
     a.push_back("-serial"); a.push_back("file:" + s.vm_dir + "/serial.log");
     a.push_back("-monitor"); a.push_back("none");
     p.qmp_socket = s.vm_dir + "/qmp.sock";
+    if (p.qmp_socket.size() >= sizeof(sockaddr_un::sun_path)) {
+        p.errors.push_back("QMP socket path too long; use a shorter data directory or VM name");
+    }
     a.push_back("-qmp"); a.push_back("unix:" + p.qmp_socket + ",server=on,wait=off");
     for (auto& extra : s.extra_args) a.push_back(extra);
 
@@ -481,11 +485,13 @@ std::string plan_to_json(const Plan& p) {
     w.kv("profile", p.profile);
     w.kv("qemu_bin", p.qemu_bin);
     w.kv("vcpus", p.vcpus);
-    w.kv("memory_mib", p.memory_mib);
+    w.kv("memory_mib", p.memory_mib).kv("memory_auto", p.memory_auto);
     w.kv("cpu_arg", p.cpu_arg);
     w.key("memory_backend").begin_object();
     w.kv("kind", p.memory_backend_kind).kv("hugepages", p.hugepages).end_object();
     w.kv("cache", p.cache).kv("aio", p.aio).kv("io_uring", p.io_uring);
+    w.key("storage");
+    p.storage.write_json(w);
     w.kv("disk_bus", p.disk_bus).kv("gpu", p.gpu).kv("resolution", p.resolution).kv("display", p.display).kv("vnc", p.vnc);
     w.kv("keymap", p.keymap).kv("mouse", p.mouse);
     w.kv("audio", p.audio).kv("audio_backend", p.audio_backend).kv("audio_device", p.audio_device);
@@ -510,6 +516,7 @@ std::string plan_to_json(const Plan& p) {
     w.key("host").begin_object();
     w.kv("cores", p.host_cores).kv("logical", p.host_logical).kv("threads_per_core", p.host_threads_per_core);
     w.kv("memory_total_mib", p.host_mem_total_mib).kv("memory_available_mib", p.host_mem_available_mib);
+    w.kv("memory_reserve_mib", p.host_reserve_mib).kv("quota_cpus", p.cpu_quota);
     w.end_object();
     w.key("warnings").begin_array();
     for (auto& s : p.warnings) w.string(s);
@@ -530,8 +537,12 @@ PlanSpec spec_from_args(const Args& a) {
     s.name = a.get("name", "macos");
     s.profile = a.get("profile", "kaze");
     int64_t v = 0;
-    if (parse_i64(a.get("cpus", "0"), v) && v > 0) s.cpus = static_cast<int>(v);
-    if (parse_i64(a.get("memory", "0"), v) && v > 0) s.memory_mib = static_cast<int>(v);
+    if (!parse_i64(a.get("cpus", "0"), v) || v < 0 || v > 128) throw std::invalid_argument("cpus must be 0 (auto) or 1..128");
+    s.cpus = static_cast<int>(v);
+    if (!parse_i64(a.get("memory", "0"), v) || (v != 0 && (v < 256 || v > 1048576))) {
+        throw std::invalid_argument("memory must be 0 (auto) or 256..1048576 MiB");
+    }
+    s.memory_mib = static_cast<int>(v);
     s.install = a.flag("install");
     s.vm_dir = a.get("vm-dir");
     s.disk = a.get("disk");

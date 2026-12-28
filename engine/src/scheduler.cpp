@@ -35,15 +35,6 @@ std::string parse_bracketed(const std::string& raw) {
     return trim(raw);
 }
 
-bool kernel_supports_io_uring(const std::string& ver) {
-    // Kernel >= 5.10 has mature io_uring for QEMU.
-    int maj = 0, min = 0;
-    if (std::sscanf(ver.c_str(), "%d.%d", &maj, &min) == 2) {
-        return maj > 5 || (maj == 5 && min >= 10);
-    }
-    return false;
-}
-
 void probe_l3_topology(LatencyReport& r, const Host& h) {
     std::set<std::vector<int>> seen;
     for (const auto& c : h.cores) {
@@ -111,19 +102,16 @@ void build_advice(LatencyReport& r) {
     if (r.has_nonstop_tsc) r.findings.push_back("nonstop_tsc present (safe +invtsc for macOS)");
     if (r.has_avic) r.findings.push_back("AMD AVIC supported (hardware virtual interrupt acceleration)");
     if (r.has_npt) r.findings.push_back("AMD NPT (Nested Page Tables) active");
-    if (r.has_io_uring_kernel) r.findings.push_back("kernel supports mature io_uring for async disk I/O");
+    if (r.io_uring_ready) r.findings.push_back("system QEMU accepted an io_uring test device");
 
     if (!r.kvm_device) {
         r.actions.push_back("enable /dev/kvm access (usermod -aG kvm $USER and load kvm_amd/kvm_intel)");
     }
     if (r.cpu_vendor.find("AMD") != std::string::npos && r.kvm_ignore_msrs != "Y" && r.kvm_ignore_msrs != "1") {
-        r.actions.push_back("sudo hayate tune --apply (required ignore_msrs=1 + report_ignored_msrs=0 for AMD macOS)");
+        r.actions.push_back("check KVM ignore_msrs with wsm-linux tune before starting macOS on AMD");
     }
     if (r.cpufreq.available && r.cpufreq.current_governor != "performance") {
         r.actions.push_back("set CPU governor to 'performance' while running the VM to avoid frequency-scaling micro-stutters");
-    }
-    if (r.hugepages_2m_total == 0) {
-        r.actions.push_back("sudo hayate tune --apply --hugepages 8192 (eliminates 4K TLB misses for guest RAM)");
     }
     if (r.thp_enabled == "always") {
         r.actions.push_back("set THP to 'madvise' to reduce compaction latency spikes");
@@ -143,10 +131,8 @@ int compute_jitter_score(const LatencyReport& r) {
     }
     if (r.kvm_report_ignored_msrs == "Y" || r.kvm_report_ignored_msrs == "1") score -= 3;
     if (r.cpufreq.available && r.cpufreq.current_governor != "performance") score -= 12;
-    if (r.hugepages_2m_total == 0) score -= 12;
     if (r.thp_enabled == "always") score -= 5;
     if (!r.has_nonstop_tsc) score -= 8;
-    if (!r.has_io_uring_kernel) score -= 5;
     if (r.swap_used_kib > (512ULL * 1024ULL)) score -= 8;
     if (r.l3_groups.size() > 1) score -= 4;
     if (score < 0) score = 0;
@@ -161,7 +147,7 @@ std::string latency_grade(int score) {
     return "D";
 }
 
-LatencyReport analyze_latency_with_host(const Host& h) {
+LatencyReport analyze_latency_with_host(const Host& h, bool check_io) {
     LatencyReport r;
     r.cpu_model = h.cpu_model;
     r.cpu_vendor = h.cpu_vendor;
@@ -175,9 +161,11 @@ LatencyReport analyze_latency_with_host(const Host& h) {
     r.has_avic = h.has_avic;
     r.has_npt = h.has_npt;
     r.kernel_version = h.kernel;
-    r.has_io_uring_kernel = kernel_supports_io_uring(h.kernel);
-    r.hugepages_2m_total = h.hugepages_total;
-    r.hugepages_2m_free = h.hugepages_free;
+    r.io_uring_ready = check_io && qemu_uring_available("qemu-system-x86_64");
+    if (h.hugepage_size_kib == 2048) {
+        r.hugepages_2m_total = h.hugepages_total;
+        r.hugepages_2m_free = h.hugepages_free;
+    }
     r.swap_total_kib = h.swap_total_kib;
     r.swap_used_kib = h.swap_total_kib >= h.swap_free_kib ? (h.swap_total_kib - h.swap_free_kib) : 0;
     r.thp_enabled = parse_bracketed(read_file("/sys/kernel/mm/transparent_hugepage/enabled"));
@@ -206,7 +194,7 @@ std::string latency_to_json(const LatencyReport& r) {
      .kv("threads_per_core", r.threads_per_core)
      .kv("unified_l3", r.unified_l3)
      .kv("kernel", r.kernel_version)
-     .kv("io_uring_ready", r.has_io_uring_kernel)
+     .kv("io_uring_ready", r.io_uring_ready)
      .kv("thp_enabled", r.thp_enabled)
      .kv("kvm_device", r.kvm_device)
      .kv("kvm_ignore_msrs", r.kvm_ignore_msrs)
@@ -262,7 +250,20 @@ std::string latency_to_json(const LatencyReport& r) {
     return w.take();
 }
 
-int latency_cli(int, char**) {
+int latency_cli(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[2]) == "--dashboard") {
+        const auto host = probe_host(ProbeScope::Scheduling);
+        const auto report = analyze_latency_with_host(host, false);
+        JsonWriter writer;
+        writer.begin_object().kv("jitter_score", report.jitter_score).kv("grade", report.grade);
+        double load = 0;
+        if (::getloadavg(&load, 1) == 1) writer.kv("load_avg", load);
+        writer.key("memory").begin_object().kv("total_kib", host.mem_total_kib).kv("available_kib", host.mem_available_kib).end_object();
+        writer.key("hugepages").begin_object().kv("2m_free", report.hugepages_2m_free).kv("2m_total", report.hugepages_2m_total).end_object();
+        writer.key("ksm").begin_object().kv("running", read_u64("/sys/kernel/mm/ksm/run") == 1).end_object().end_object();
+        std::printf("%s\n", writer.str().c_str());
+        return 0;
+    }
     LatencyReport r = analyze_latency();
     std::printf("%s\n", latency_to_json(r).c_str());
     return 0;

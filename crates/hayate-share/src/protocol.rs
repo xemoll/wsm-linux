@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,7 @@ pub const TEMP_FILE_PREFIX: &str = ".";
 
 /// Marker embedded in temporary upload filenames created by `stream_body_to_file`.
 pub const TEMP_FILE_MARKER: &str = ".part-";
+pub(crate) const STAGING_PREFIX: &str = ".wsm.part-";
 
 /// Maximum filename length permitted across Linux ext4/btrfs and macOS APFS.
 pub const MAX_FILENAME_BYTES: usize = 255;
@@ -305,6 +307,18 @@ pub fn weak_etag(size: u64, mtime_secs: u64) -> String {
     format!("W/\"{size:x}-{mtime_secs:x}\"")
 }
 
+pub(crate) fn file_etag(meta: &fs::Metadata) -> String {
+    format!(
+        "W/\"{:x}-{:x}-{:x}-{:x}-{:x}-{:x}\"",
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    )
+}
+
 /// Streaming SHA-256 digest helper using fixed stack buffers.
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
@@ -381,7 +395,13 @@ pub fn format_eta(secs: u64) -> String {
 
 /// True when a filename is one of Hayate Transfer's hidden partial staging files.
 pub fn is_temp_upload_name(name: &str) -> bool {
-    name.starts_with(TEMP_FILE_PREFIX) && name.contains(TEMP_FILE_MARKER)
+    name.starts_with(TEMP_FILE_PREFIX)
+        && name
+            .rsplit_once(TEMP_FILE_MARKER)
+            .is_some_and(|(prefix, suffix)| {
+                (suffix.len() == 8 || (prefix == ".wsm" && matches!(suffix.len(), 32 | 64)))
+                    && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
 }
 
 /// Metadata summary for a file stored inside the transfer directory.
@@ -412,7 +432,7 @@ impl TransferEntry {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let category = classify_filename(&name);
-        let etag = weak_etag(size, modified_unix);
+        let etag = file_etag(meta);
         Some(Self {
             name,
             path,
@@ -510,15 +530,14 @@ pub fn cleanup_stale_temp_files(root: &Path, max_age: Duration) -> std::io::Resu
     let mut removed = 0usize;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
+        if !is_temp_upload_name(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
         let path = entry.path();
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_temp_upload_name(&name) {
+        if !meta.is_file() || meta.nlink() != 1 {
             continue;
         }
         let age = meta
@@ -526,7 +545,22 @@ pub fn cleanup_stale_temp_files(root: &Path, max_age: Duration) -> std::io::Resu
             .ok()
             .and_then(|m| now.duration_since(m).ok())
             .unwrap_or(Duration::ZERO);
-        if age >= max_age && fs::remove_file(&path).is_ok() {
+        if age < max_age {
+            continue;
+        }
+        let Ok(file) = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        else {
+            continue;
+        };
+        if file.try_lock().is_ok()
+            && file.metadata().is_ok_and(|current| {
+                current.ino() == meta.ino() && current.modified().ok() == meta.modified().ok()
+            })
+            && fs::remove_file(&path).is_ok()
+        {
             removed += 1;
         }
     }
@@ -562,10 +596,11 @@ pub fn etag_matches(if_none_match: &str, current_etag: &str) -> bool {
     if if_none_match.trim() == "*" {
         return true;
     }
+    let current = current_etag.strip_prefix("W/").unwrap_or(current_etag);
     if_none_match
         .split(',')
         .map(str::trim)
-        .any(|tag| tag == current_etag)
+        .any(|tag| tag.strip_prefix("W/").unwrap_or(tag) == current)
 }
 
 /// Check that a total filename length fits filesystem limits including a temp suffix.
@@ -672,6 +707,7 @@ mod tests {
         let tag = weak_etag(2048, 1700000000);
         assert_eq!(tag, "W/\"800-6553f100\"");
         assert!(etag_matches(&tag, &tag));
+        assert!(etag_matches(&tag[2..], &tag));
         assert!(etag_matches(&format!("W/\"1-2\", {tag}"), &tag));
         assert!(etag_matches("*", &tag));
         assert!(!etag_matches("W/\"1-2\"", &tag));
@@ -728,8 +764,10 @@ mod tests {
         assert_eq!(stats.disk_images, 1);
         assert_eq!(stats.stale_temp_files, 1);
 
+        fs::write(dir.join(".notes.part-final"), b"not an upload").unwrap();
         let removed = cleanup_stale_temp_files(&dir, Duration::from_secs(0)).unwrap();
         assert_eq!(removed, 1);
+        assert!(dir.join(".notes.part-final").exists());
         assert!(!dir.join(".partial.part-deadbeef").exists());
         assert!(dir.join("Raycast.app.zip").exists());
 
